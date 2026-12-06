@@ -1,5 +1,6 @@
 - hosts: all
   become: true
+  gather_facts: false
   roles:
   - role: k3s
     tags: ["install"]

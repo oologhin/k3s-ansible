@@ -1,0 +1,15 @@
+ANSIBLE_PLAYBOOK ?= ansible-playbook
+INVENTORY ?= tomis,
+SSH_ARGS ?=
+
+.PHONY: clean
+
+clean:
+	@printf 'WARNING: this removes K3s and all cluster data, netconf resources and certificates, and Helm from %s.\n' "$(INVENTORY)"
+	@printf 'Type CLEAN to continue: '; \
+	read -r confirmation; \
+	if [ "$$confirmation" != "CLEAN" ]; then \
+		echo "Cleanup cancelled."; \
+		exit 1; \
+	fi
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) playbooks/clean.yml -K

@@ -1,3 +1,67 @@
-# Include the install tasks
+- name: Check whether Python 3 is available
+  ansible.builtin.raw: command -v python3
+  register: python3_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Explain missing Python in check mode
+  ansible.builtin.fail:
+    msg: >-
+      Python 3 is missing on this host. Run make deploy to bootstrap it before
+      using make check.
+  when:
+    - ansible_check_mode
+    - python3_check.rc != 0
+
+- name: Bootstrap Python 3
+  ansible.builtin.raw: |
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update && apt-get install -y python3
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y python3
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y python3
+    elif command -v zypper >/dev/null 2>&1; then
+      zypper --non-interactive install python3
+    elif command -v apk >/dev/null 2>&1; then
+      apk add python3
+    else
+      echo "No supported package manager found to install Python 3." >&2
+      exit 1
+    fi
+  when:
+    - python3_check.rc != 0
+    - not ansible_check_mode
+  changed_when: python3_check.rc != 0
+
+- name: Record Python 3 installed by this role
+  ansible.builtin.raw: |
+    mkdir -p /var/lib/k3s-ansible
+    touch /var/lib/k3s-ansible/python3-installed
+  when:
+    - python3_check.rc != 0
+    - not ansible_check_mode
+  changed_when: true
+
+- name: Gather facts after Python bootstrap
+  ansible.builtin.setup:
+
+- name: Check whether K3s is already installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/k3s
+  register: k3s_binary
+
+# A dry run is only meaningful against an existing install: on a fresh host
+# check mode skips the K3s install, so every later step would fail.
+- name: Require an existing K3s install in check mode
+  ansible.builtin.fail:
+    msg: >-
+      K3s is not installed on this host yet. `make check` is only meaningful
+      after the first `make deploy`; run `make deploy` instead.
+  when:
+    - ansible_check_mode
+    - not k3s_binary.stat.exists
+
 - include_tasks: install.yml
   tags: install

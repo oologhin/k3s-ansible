@@ -1,2 +1,27 @@
 ---
-# defaults file for roles/k3s
+# Cluster name: used as the cluster, context and user name in the kubeconfig
+# written to the laptop (~/.kube/<cluster_name>.yaml).
+cluster_name: k3s
+
+# Node IP for k3s (--node-ip). Empty = let k3s auto-detect.
+k3s_node_ip: ""
+
+# Address the laptop uses to reach the API server (port 6443).
+k3s_api_address: "{{ k3s_node_ip if k3s_node_ip | length > 0 else inventory_hostname }}"
+
+# Where the laptop kubeconfig is written.
+k3s_local_kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/{{ cluster_name }}.yaml"
+
+# Helm (installed on the node to deploy the Dashboard).
+k3s_helm_version: v3.22.1
+
+# Kubernetes Dashboard. The project is archived and its Helm repository
+# (kubernetes.github.io/dashboard) is offline, so the final chart release is
+# installed directly from its GitHub release asset. The archive bundles its
+# dependencies (Kong etc.), so no other Helm repository is needed.
+k3s_dashboard_chart_version: 7.14.0
+k3s_dashboard_chart_url: "https://github.com/kubernetes-retired/dashboard/releases/download/kubernetes-dashboard-{{ k3s_dashboard_chart_version }}/kubernetes-dashboard-{{ k3s_dashboard_chart_version }}.tgz"
+k3s_dashboard_namespace: kubernetes-dashboard
+k3s_dashboard_admin_user: admin-user
+# Chart 7.x exposes the Dashboard through its Kong proxy (HTTPS on 443).
+k3s_dashboard_service: kubernetes-dashboard-kong-proxy

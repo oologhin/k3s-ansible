@@ -1,0 +1,26 @@
+---
+service: k3s
+domain: diezus.home.arpa
+
+netconf_fqdn: "{{ service }}.{{ domain }}"
+netconf_namespace: kubernetes-dashboard
+# Dashboard chart 7.x serves through its Kong proxy (HTTPS on 443).
+netconf_backend_service: kubernetes-dashboard-kong-proxy
+netconf_backend_port: 443
+netconf_tls_secret: "{{ service }}-dashboard-tls"
+netconf_tls_dir: /etc/rancher/k3s/netconf
+netconf_cert_path: "{{ netconf_tls_dir }}/{{ service }}.crt"
+netconf_key_path: "{{ netconf_tls_dir }}/{{ service }}.key"
+netconf_transport_name: "{{ service }}-dashboard-transport"
+
+# Firewall (applied only if ufw or firewalld is active on the host).
+# 443/tcp: Dashboard via Traefik. 6443/tcp: Kubernetes API for the laptop kubeconfig.
+netconf_firewall_ports:
+  - 443/tcp
+  - 6443/tcp
+# Restrict the ports above to this source (e.g. 192.168.50.0/24). Empty = any.
+netconf_firewall_source: ""
+# K3s pod and service networks; they must be allowed for in-cluster traffic.
+netconf_k3s_networks:
+  - 10.42.0.0/16
+  - 10.43.0.0/16
