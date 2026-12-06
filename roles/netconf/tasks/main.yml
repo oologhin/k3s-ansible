@@ -1,0 +1,151 @@
+---
+- name: Install OpenSSL for the local service certificate
+  ansible.builtin.package:
+    name: openssl
+    state: present
+
+- name: Create the local certificate directory
+  ansible.builtin.file:
+    path: "{{ netconf_tls_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Generate a self-signed certificate for the service hostname
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -x509
+      - -nodes
+      - -days
+      - "825"
+      - -newkey
+      - rsa:2048
+      - -keyout
+      - "{{ netconf_key_path }}"
+      - -out
+      - "{{ netconf_cert_path }}"
+      - -subj
+      - "/CN={{ netconf_fqdn }}"
+      - -addext
+      - "subjectAltName=DNS:{{ netconf_fqdn }}"
+    creates: "{{ netconf_cert_path }}"
+
+- name: Restrict access to the private key
+  ansible.builtin.file:
+    path: "{{ netconf_key_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Apply the Dashboard TLS secret
+  ansible.builtin.shell: |
+    kubectl create secret tls {{ netconf_tls_secret }} \
+      --namespace {{ netconf_namespace }} \
+      --cert {{ netconf_cert_path }} \
+      --key {{ netconf_key_path }} \
+      --dry-run=client -o yaml |
+    kubectl apply -f -
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: netconf_tls_secret_result
+  changed_when: "' created' in netconf_tls_secret_result.stdout or ' configured' in netconf_tls_secret_result.stdout"
+
+- name: Wait for the Traefik ServersTransport CRD
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - get
+      - crd
+      - serverstransports.traefik.io
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: netconf_transport_crd
+  changed_when: false
+  retries: 30
+  delay: 5
+  until: netconf_transport_crd.rc == 0
+
+- name: Wait for the Traefik ServersTransport CRD to become established
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - wait
+      - --for=condition=Established
+      - --timeout=120s
+      - crd/serverstransports.traefik.io
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  changed_when: false
+
+- name: Configure Traefik to trust the Dashboard's in-cluster TLS endpoint
+  ansible.builtin.shell: |
+    kubectl apply -f - <<'K8S'
+    apiVersion: traefik.io/v1alpha1
+    kind: ServersTransport
+    metadata:
+      name: {{ netconf_transport_name }}
+      namespace: {{ netconf_namespace }}
+    spec:
+      insecureSkipVerify: true
+    K8S
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: netconf_transport_result
+  changed_when: "' created' in netconf_transport_result.stdout or ' configured' in netconf_transport_result.stdout"
+
+# Earlier versions created a standard Ingress with this name. Traefik ignores
+# the ServersTransport annotation on an Ingress, so it is replaced by the
+# IngressRoute below; remove the old one so the two don't compete.
+- name: Remove the old Dashboard Ingress
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --namespace
+      - "{{ netconf_namespace }}"
+      - delete
+      - ingress
+      - "{{ service }}"
+      - --ignore-not-found=true
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: netconf_old_ingress_result
+  changed_when: "'deleted' in netconf_old_ingress_result.stdout"
+
+# A Traefik IngressRoute names the ServersTransport directly on the backend,
+# so Traefik skips verifying the Dashboard's internal certificate.
+- name: Route the internal service hostname to the Dashboard
+  ansible.builtin.shell: |
+    kubectl apply -f - <<'K8S'
+    apiVersion: traefik.io/v1alpha1
+    kind: IngressRoute
+    metadata:
+      name: {{ service }}
+      namespace: {{ netconf_namespace }}
+    spec:
+      entryPoints:
+        - websecure
+      routes:
+        - match: Host(`{{ netconf_fqdn }}`)
+          kind: Rule
+          services:
+            - name: {{ netconf_backend_service }}
+              port: {{ netconf_backend_port }}
+              scheme: https
+              serversTransport: {{ netconf_transport_name }}
+      tls:
+        secretName: {{ netconf_tls_secret }}
+    K8S
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: netconf_ingress_result
+  changed_when: "' created' in netconf_ingress_result.stdout or ' configured' in netconf_ingress_result.stdout"
+
+- name: Open firewall ports for the Dashboard and the Kubernetes API
+  ansible.builtin.include_tasks: firewall.yml

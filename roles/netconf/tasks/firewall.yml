@@ -1,0 +1,63 @@
+---
+# Opens the ports needed by netconf and the laptop kubeconfig. Does nothing
+# when neither ufw nor firewalld is active.
+- name: Detect an active ufw firewall
+  ansible.builtin.shell: >-
+    command -v ufw >/dev/null && ufw status | grep -q '^Status: active'
+  register: netconf_ufw_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Detect an active firewalld firewall
+  ansible.builtin.shell: >-
+    command -v firewall-cmd >/dev/null && firewall-cmd --state
+  register: netconf_firewalld_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Open ports in ufw
+  when: netconf_ufw_active.rc == 0
+  block:
+    - name: Allow K3s ports in ufw
+      ansible.builtin.command: >-
+        ufw allow
+        {% if netconf_firewall_source | length > 0 %}from {{ netconf_firewall_source }} to any port {{ item.split('/')[0] }} proto {{ item.split('/')[1] }}{% else %}{{ item }}{% endif %}
+      loop: "{{ netconf_firewall_ports }}"
+      register: netconf_ufw_ports
+      changed_when: "'Skipping' not in netconf_ufw_ports.stdout"
+
+    - name: Allow K3s pod and service networks in ufw
+      ansible.builtin.command: ufw allow from {{ item }} to any
+      loop: "{{ netconf_k3s_networks }}"
+      register: netconf_ufw_networks
+      changed_when: "'Skipping' not in netconf_ufw_networks.stdout"
+
+- name: Open ports in firewalld
+  when: netconf_firewalld_active.rc == 0
+  block:
+    - name: Allow K3s ports in firewalld
+      ansible.builtin.command: >-
+        firewall-cmd --permanent
+        {% if netconf_firewall_source | length > 0 %}--add-rich-rule=rule family=ipv4 source address={{ netconf_firewall_source }} port port={{ item.split('/')[0] }} protocol={{ item.split('/')[1] }} accept{% else %}--add-port={{ item }}{% endif %}
+      loop: "{{ netconf_firewall_ports }}"
+      register: netconf_firewalld_ports
+      changed_when: "'ALREADY_ENABLED' not in netconf_firewalld_ports.stderr"
+
+    - name: Trust K3s pod and service networks in firewalld
+      ansible.builtin.command: firewall-cmd --permanent --zone=trusted --add-source={{ item }}
+      loop: "{{ netconf_k3s_networks }}"
+      register: netconf_firewalld_networks
+      changed_when: "'ALREADY_ENABLED' not in netconf_firewalld_networks.stderr"
+
+    - name: Reload firewalld
+      ansible.builtin.command: firewall-cmd --reload
+      when: netconf_firewalld_ports is changed or netconf_firewalld_networks is changed
+
+- name: Report firewall status
+  ansible.builtin.debug:
+    msg: >-
+      {% if netconf_ufw_active.rc == 0 %}ufw: opened {{ netconf_firewall_ports | join(', ') }}
+      {% elif netconf_firewalld_active.rc == 0 %}firewalld: opened {{ netconf_firewall_ports | join(', ') }}
+      {% else %}No active ufw/firewalld found; no firewall changes made.{% endif %}

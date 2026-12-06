@@ -1,150 +1,257 @@
-# Task to install dependencies
 - name: Install dependencies
-  package:
-    name: "{{ item }}"
+  ansible.builtin.package:
+    name:
+      - curl
+      - ca-certificates
+      - gnupg
+      - lsb-release
     state: present
-  loop:
-  - curl
-  - ca-certificates
-  - gnupg
-  - lsb-release
-  register: dependencies_result
 
-- name: Print dependencies installation result
-  debug:
-    var: dependencies_result
-
-# Task to install K3s
+# ---- K3s ----
+# Runs only when k3s is not installed yet. To change the node IP or name of an
+# existing install, run `make clean` first.
 - name: Install K3s
-  shell: |
-    curl -sfL https://get.k3s.io | sh -
-  register: k3s_install_result
+  ansible.builtin.shell: |
+    set -o pipefail
+    curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="{{ k3s_install_args }}" sh -
+  args:
+    executable: /bin/bash
+    creates: /usr/local/bin/k3s
+  vars:
+    k3s_install_args: >-
+      server
+      --tls-san {{ inventory_hostname }}
+      {% if k3s_node_ip | length > 0 %}--node-ip {{ k3s_node_ip }} --tls-san {{ k3s_node_ip }}{% endif %}
 
-- name: Print K3s installation result
-  debug:
-    var: k3s_install_result
-
-# Ensure K3s service is running and enable it to start on boot
-- name: Ensure K3s service is running
-  systemd:
+- name: Ensure K3s service is running and enabled
+  ansible.builtin.systemd:
     name: k3s
-    enabled: yes
+    enabled: true
     state: started
 
-# Task to check the status of the K3s service
-- name: Check K3s service status
-  command: systemctl status k3s
-  register: k3s_service_status
-  ignore_errors: yes
-
-- name: Print K3s service status
-  debug:
-    var: k3s_service_status
-
-# Ensure kubectl is configured correctly
-- name: Set KUBECONFIG environment variable
-  shell: |
-    export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-  register: kubeconfig_result
-
-- name: Print KUBECONFIG environment setup result
-  debug:
-    var: kubeconfig_result
-
-# Wait for K3s to be ready
-- name: Wait for K3s to be ready
-  shell: |
-    export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-    kubectl get nodes
+- name: Wait for the K3s node to be Ready
+  ansible.builtin.command: /usr/local/bin/k3s kubectl get nodes --no-headers
   register: k3s_ready_result
-  until: k3s_ready_result.stdout.find('Ready') != -1
+  until: k3s_ready_result.rc == 0 and ' Ready ' in k3s_ready_result.stdout
   retries: 40
-  delay: 20
+  delay: 15
+  changed_when: false
+  check_mode: false
 
-- name: Print K3s readiness result
-  debug:
-    var: k3s_ready_result
+# ---- Kubeconfigs named after cluster_name (laptop and host user) ----
+- name: Read the K3s kubeconfig
+  ansible.builtin.slurp:
+    src: /etc/rancher/k3s/k3s.yaml
+  register: k3s_kubeconfig_raw
 
-# Task to install Helm
-- name: Download Helm
-  shell: |
-    curl -sSL https://get.helm.sh/helm-v3.7.1-linux-amd64.tar.gz -o /tmp/helm.tar.gz
-  register: helm_download_result
+- name: Rename the K3s kubeconfig cluster, context and user to {{ cluster_name }}
+  ansible.builtin.set_fact:
+    k3s_kubeconfig_named: >-
+      {{ k3s_kubeconfig_raw.content | b64decode
+         | regex_replace('(?m)^(\s*(- )?(name|cluster|user|current-context)): default$', '\1: ' ~ cluster_name) }}
+  no_log: true
 
-- name: Extract Helm
-  shell: |
-    tar -zxvf /tmp/helm.tar.gz -C /tmp
-  register: helm_extract_result
+# The SSH user on the host gets ~/.kube/config so plain `kubectl` works there
+# without sudo. It talks to the local API server (127.0.0.1:6443).
+- name: Find the SSH user on the host
+  ansible.builtin.command: id -un
+  become: false
+  register: k3s_host_user
+  changed_when: false
+  check_mode: false
 
-- name: Move Helm to /usr/local/bin
-  shell: |
-    mv /tmp/linux-amd64/helm /usr/local/bin/helm
-  register: helm_move_result
+- name: Look up the SSH user's home directory
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ k3s_host_user.stdout }}"
 
-# Task to add Helm repo for Kubernetes Dashboard
-- name: Add Helm repo for Kubernetes Dashboard
-  shell: helm repo add kubernetes-dashboard https://kubernetes.github.io/dashboard/
+- name: Ensure ~/.kube exists for {{ k3s_host_user.stdout }} on the host
+  ansible.builtin.file:
+    path: "{{ getent_passwd[k3s_host_user.stdout][4] }}/.kube"
+    state: directory
+    owner: "{{ k3s_host_user.stdout }}"
+    group: "{{ getent_passwd[k3s_host_user.stdout][2] }}"
+    mode: "0700"
+
+- name: Write ~/.kube/config for {{ k3s_host_user.stdout }} on the host as context {{ cluster_name }}
+  ansible.builtin.copy:
+    dest: "{{ getent_passwd[k3s_host_user.stdout][4] }}/.kube/config"
+    content: "{{ k3s_kubeconfig_named }}"
+    owner: "{{ k3s_host_user.stdout }}"
+    group: "{{ getent_passwd[k3s_host_user.stdout][2] }}"
+    mode: "0600"
+    backup: true
+  diff: false
+
+# k3s's kubectl ignores ~/.kube/config and uses the root-only
+# /etc/rancher/k3s/k3s.yaml unless KUBECONFIG is set. The block goes at the
+# top of ~/.bashrc because Ubuntu's .bashrc returns early for non-interactive
+# shells (such as `ssh host kubectl ...`).
+- name: Point kubectl at ~/.kube/config for {{ k3s_host_user.stdout }} on the host
+  ansible.builtin.blockinfile:
+    path: "{{ getent_passwd[k3s_host_user.stdout][4] }}/.bashrc"
+    marker: "# {mark} k3s-ansible kubeconfig"
+    block: export KUBECONFIG="$HOME/.kube/config"
+    insertbefore: BOF
+    create: true
+    owner: "{{ k3s_host_user.stdout }}"
+    group: "{{ getent_passwd[k3s_host_user.stdout][2] }}"
+    mode: "0644"
+
+- name: Ensure the laptop kubeconfig directory exists
+  ansible.builtin.file:
+    path: "{{ k3s_local_kubeconfig | dirname }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Write the kubeconfig to the laptop as context {{ cluster_name }}
+  ansible.builtin.copy:
+    dest: "{{ k3s_local_kubeconfig }}"
+    mode: "0600"
+    content: >-
+      {{ k3s_kubeconfig_named
+         | regex_replace('https://127\.0\.0\.1:6443', 'https://' ~ k3s_api_address ~ ':6443') }}
+  delegate_to: localhost
+  become: false
+  diff: false
+
+# ---- Helm ----
+- name: Check installed Helm version
+  ansible.builtin.command: /usr/local/bin/helm version --short
+  register: helm_installed_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install Helm {{ k3s_helm_version }}
+  when: (helm_installed_version.stdout | default('')).split('+')[0] != k3s_helm_version
+  vars:
+    helm_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64', 'armv7l': 'arm'}.get(ansible_facts['architecture'], ansible_facts['architecture']) }}"
+  block:
+    - name: Download Helm
+      ansible.builtin.get_url:
+        url: "https://get.helm.sh/helm-{{ k3s_helm_version }}-linux-{{ helm_arch }}.tar.gz"
+        dest: /tmp/helm.tar.gz
+        mode: "0644"
+
+    - name: Extract Helm
+      ansible.builtin.unarchive:
+        src: /tmp/helm.tar.gz
+        dest: /tmp
+        remote_src: true
+
+    - name: Move Helm to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/linux-{{ helm_arch }}/helm"
+        dest: /usr/local/bin/helm
+        remote_src: true
+        mode: "0755"
+
+    - name: Remove Helm download artifacts
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /tmp/helm.tar.gz
+        - "/tmp/linux-{{ helm_arch }}"
+
+# ---- Kubernetes Dashboard ----
+- name: Deploy Kubernetes Dashboard with Helm
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/helm
+      - upgrade
+      - --install
+      - kubernetes-dashboard
+      - "{{ k3s_dashboard_chart_url }}"
+      - --namespace
+      - "{{ k3s_dashboard_namespace }}"
+      - --create-namespace
+      - --wait
+      - --timeout
+      - 10m
   environment:
-    PATH: "{{ ansible_env.PATH }}:/usr/local/bin"
-  register: helm_repo_add_result
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: dashboard_helm_result
+  changed_when: true
 
-- name: Print Helm repo add result
-  debug:
-    var: helm_repo_add_result
+- name: Create the Dashboard admin service account
+  ansible.builtin.shell: |
+    /usr/local/bin/k3s kubectl apply -f - <<'K8S'
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: {{ k3s_dashboard_admin_user }}
+      namespace: {{ k3s_dashboard_namespace }}
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: {{ k3s_dashboard_admin_user }}
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: cluster-admin
+    subjects:
+      - kind: ServiceAccount
+        name: {{ k3s_dashboard_admin_user }}
+        namespace: {{ k3s_dashboard_namespace }}
+    K8S
+  register: dashboard_admin_result
+  changed_when: "' created' in dashboard_admin_result.stdout or ' configured' in dashboard_admin_result.stdout"
 
-# Task to update Helm repositories
-- name: Update Helm repositories
-  shell: helm repo update
-  environment:
-    PATH: "{{ ansible_env.PATH }}:/usr/local/bin"
-  register: helm_repo_update_result
-
-- name: Print Helm repo update result
-  debug:
-    var: helm_repo_update_result
-
-# Task to create namespace for Kubernetes Dashboard
-- name: Create namespace for Kubernetes Dashboard
-  kubernetes.core.k8s:
-    state: present
-    definition:
-      apiVersion: v1
-      kind: Namespace
-      metadata:
-        name: kubernetes-dashboard
-  register: dashboard_namespace_result
-
-- name: Print Kubernetes Dashboard namespace creation result
-  debug:
-    var: dashboard_namespace_result
-
-# Task to deploy Kubernetes Dashboard using Helm
-- name: Deploy Kubernetes Dashboard using Helm
-  shell: helm install kubernetes-dashboard kubernetes-dashboard/kubernetes-dashboard --namespace kubernetes-dashboard --set serviceAccount.create=true,serviceAccount.name=admin-user,rbac.clusterAdminRole=true
-  environment:
-    PATH: "{{ ansible_env.PATH }}:/usr/local/bin"
-  register: dashboard_helm_install_result
-
-- name: Print Kubernetes Dashboard Helm installation result
-  debug:
-    var: dashboard_helm_install_result
-
-# Task to get admin user token for Kubernetes Dashboard login
-- name: Get admin user token for dashboard login
-  command: kubectl -n kubernetes-dashboard create token admin-user
+- name: Get admin user token for Dashboard login
+  ansible.builtin.command: >-
+    /usr/local/bin/k3s kubectl -n {{ k3s_dashboard_namespace }}
+    create token {{ k3s_dashboard_admin_user }} --duration 24h
   register: admin_token_result
+  changed_when: false
+  when: not ansible_check_mode
 
-- name: Print admin user token result
-  debug:
-    var: admin_token_result
+- name: Show Dashboard admin token (treat as a secret)
+  ansible.builtin.debug:
+    msg: "{{ admin_token_result.stdout }}"
+  when: not ansible_check_mode
 
-# Task to forward port for Kubernetes Dashboard
-- name: Forward port for Kubernetes Dashboard
-  command: kubectl port-forward -n kubernetes-dashboard service/kubernetes-dashboard 8443:443
-  async: 3600
-  poll: 0
-  register: port_forward_result
+# Permanent local-only Dashboard port for SSH tunnels, no time limit:
+#   ssh -L 8443:127.0.0.1:8443 <host>   then   https://localhost:8443/
+# --address 127.0.0.1 keeps it off the network. systemd restarts it if it
+# exits (e.g. after a Dashboard pod restart) and starts it at boot after k3s.
+- name: Install the local Dashboard port-forward service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/k3s-dashboard-port-forward.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Kubernetes Dashboard on 127.0.0.1:8443 (for SSH tunnels)
+      After=k3s.service
+      Wants=k3s.service
 
-- name: Print port forward result
-  debug:
-    var: port_forward_result
+      [Service]
+      Environment=KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+      ExecStart=/usr/local/bin/k3s kubectl port-forward --address 127.0.0.1 -n {{ k3s_dashboard_namespace }} service/{{ k3s_dashboard_service }} 8443:443
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  register: dashboard_port_forward_unit
+
+- name: Enable and start the local Dashboard port-forward
+  ansible.builtin.systemd:
+    name: k3s-dashboard-port-forward.service
+    daemon_reload: "{{ dashboard_port_forward_unit is changed }}"
+    enabled: true
+    state: "{{ 'restarted' if dashboard_port_forward_unit is changed else 'started' }}"
+  # In check mode a new unit file isn't really written, so skip it then.
+  when: not (ansible_check_mode and dashboard_port_forward_unit is changed)
+
+- name: Show how to use the laptop kubeconfig
+  ansible.builtin.debug:
+    msg:
+      - "Laptop: KUBECONFIG={{ k3s_local_kubeconfig }} kubectl get nodes (context {{ cluster_name }})"
+      - "Host:   ssh {{ inventory_hostname }} kubectl get nodes (~/.kube/config for {{ k3s_host_user.stdout }}, context {{ cluster_name }})"

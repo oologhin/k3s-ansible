@@ -1,0 +1,141 @@
+- hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Remove netconf resources from the cluster
+      ansible.builtin.raw: |
+        set -e
+        if [ -x /usr/local/bin/k3s ] \
+          && /usr/local/bin/k3s kubectl get namespace kubernetes-dashboard >/dev/null 2>&1; then
+          /usr/local/bin/k3s kubectl -n kubernetes-dashboard delete ingress k3s --ignore-not-found=true
+          if /usr/local/bin/k3s kubectl get crd ingressroutes.traefik.io >/dev/null 2>&1; then
+            /usr/local/bin/k3s kubectl -n kubernetes-dashboard delete ingressroute.traefik.io k3s --ignore-not-found=true
+          fi
+          /usr/local/bin/k3s kubectl -n kubernetes-dashboard delete secret k3s-dashboard-tls --ignore-not-found=true
+          if /usr/local/bin/k3s kubectl get crd serverstransports.traefik.io >/dev/null 2>&1; then
+            /usr/local/bin/k3s kubectl -n kubernetes-dashboard delete serverstransport.traefik.io k3s-dashboard-transport --ignore-not-found=true
+          fi
+          echo NETCONF_RESOURCES_REMOVED
+        else
+          echo NETCONF_RESOURCES_NOT_FOUND
+        fi
+      register: netconf_resource_cleanup
+      changed_when: "'NETCONF_RESOURCES_REMOVED' in netconf_resource_cleanup.stdout"
+
+    - name: Remove the netconf self-signed certificate files
+      ansible.builtin.raw: |
+        if [ -d /etc/rancher/k3s/netconf ]; then
+          rm -rf /etc/rancher/k3s/netconf
+          echo NETCONF_CERTIFICATES_REMOVED
+        else
+          echo NETCONF_CERTIFICATES_NOT_FOUND
+        fi
+      register: netconf_certificate_cleanup
+      changed_when: "'NETCONF_CERTIFICATES_REMOVED' in netconf_certificate_cleanup.stdout"
+
+    - name: Remove the local Dashboard port-forward service
+      ansible.builtin.raw: |
+        if [ -f /etc/systemd/system/k3s-dashboard-port-forward.service ]; then
+          systemctl disable --now k3s-dashboard-port-forward.service
+          rm -f /etc/systemd/system/k3s-dashboard-port-forward.service
+          systemctl daemon-reload
+          echo PORT_FORWARD_REMOVED
+        else
+          echo PORT_FORWARD_NOT_FOUND
+        fi
+      register: port_forward_cleanup
+      changed_when: "'PORT_FORWARD_REMOVED' in port_forward_cleanup.stdout"
+
+    - name: Uninstall K3s and remove cluster data
+      ansible.builtin.raw: |
+        if [ -x /usr/local/bin/k3s-uninstall.sh ]; then
+          /usr/local/bin/k3s-uninstall.sh
+          echo K3S_UNINSTALL_COMPLETED
+        elif [ -x /usr/local/bin/k3s-agent-uninstall.sh ]; then
+          /usr/local/bin/k3s-agent-uninstall.sh
+          echo K3S_UNINSTALL_COMPLETED
+        else
+          echo K3S_NOT_INSTALLED
+        fi
+      register: k3s_uninstall
+      changed_when: "'K3S_UNINSTALL_COMPLETED' in k3s_uninstall.stdout"
+
+    # Runs as the SSH user (no sudo), so ~ is that user's home. Only removes a
+    # kubeconfig that points at the local K3s API server; others are left alone.
+    - name: Remove the SSH user's kubeconfig for the local K3s cluster
+      ansible.builtin.raw: |
+        removed=0
+        if [ -f ~/.kube/config ] && grep -q 'server: https://127.0.0.1:6443' ~/.kube/config; then
+          rm -f ~/.kube/config ~/.kube/config.*~
+          removed=1
+        fi
+        if [ -f ~/.bashrc ] && grep -q '# BEGIN k3s-ansible kubeconfig' ~/.bashrc; then
+          sed -i '/# BEGIN k3s-ansible kubeconfig/,/# END k3s-ansible kubeconfig/d' ~/.bashrc
+          removed=1
+        fi
+        if [ "$removed" = 1 ]; then
+          echo USER_KUBECONFIG_REMOVED
+        else
+          echo USER_KUBECONFIG_NOT_FOUND
+        fi
+      become: false
+      register: user_kubeconfig_cleanup
+      changed_when: "'USER_KUBECONFIG_REMOVED' in user_kubeconfig_cleanup.stdout"
+
+    # Older versions of the role added this repository; current ones do not.
+    - name: Remove the Kubernetes Dashboard Helm repository
+      ansible.builtin.raw: |
+        if [ -x /usr/local/bin/helm ] \
+          && [ -f /root/.config/helm/repositories.yaml ] \
+          && grep -Fq 'name: kubernetes-dashboard' /root/.config/helm/repositories.yaml; then
+          /usr/local/bin/helm repo remove kubernetes-dashboard
+          echo HELM_REPOSITORY_REMOVED
+        else
+          echo HELM_REPOSITORY_NOT_FOUND
+        fi
+      register: helm_repository_cleanup
+      changed_when: "'HELM_REPOSITORY_REMOVED' in helm_repository_cleanup.stdout"
+
+    - name: Remove Helm binary installed by the K3s role
+      ansible.builtin.raw: |
+        if [ -f /usr/local/bin/helm ]; then
+          rm -f /usr/local/bin/helm
+          echo HELM_BINARY_REMOVED
+        else
+          echo HELM_BINARY_NOT_FOUND
+        fi
+      register: helm_cleanup
+      changed_when: "'HELM_BINARY_REMOVED' in helm_cleanup.stdout"
+
+    - name: Remove Helm download artifacts
+      ansible.builtin.raw: |
+        rm -f /tmp/helm.tar.gz
+        rm -rf /tmp/linux-amd64 /tmp/linux-arm64 /tmp/linux-arm
+      register: helm_artifact_cleanup
+      changed_when: true
+
+    - name: Remove Python 3 only if this role installed it
+      ansible.builtin.raw: |
+        if [ -f /var/lib/k3s-ansible/python3-installed ]; then
+          if command -v apt-get >/dev/null 2>&1; then
+            apt-get remove -y python3
+          elif command -v dnf >/dev/null 2>&1; then
+            dnf remove -y python3
+          elif command -v yum >/dev/null 2>&1; then
+            yum remove -y python3
+          elif command -v zypper >/dev/null 2>&1; then
+            zypper --non-interactive remove python3
+          elif command -v apk >/dev/null 2>&1; then
+            apk del python3
+          else
+            echo "No supported package manager found to remove bootstrapped Python 3." >&2
+            exit 1
+          fi
+          rm -f /var/lib/k3s-ansible/python3-installed
+          rmdir /var/lib/k3s-ansible
+          echo BOOTSTRAPPED_PYTHON_REMOVED
+        else
+          echo PYTHON_NOT_INSTALLED_BY_ROLE
+        fi
+      register: python_cleanup
+      changed_when: "'BOOTSTRAPPED_PYTHON_REMOVED' in python_cleanup.stdout"
