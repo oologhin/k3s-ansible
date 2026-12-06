@@ -15,6 +15,7 @@ on the host first if it is missing.
 - [Settings](#settings)
 - [Dry run (`make check`)](#dry-run-make-check)
 - [1. After deploy](#1-after-deploy)
+  - [Dashboard through an SSH tunnel (port 8443)](#dashboard-through-an-ssh-tunnel-port-8443)
   - [Dashboard admin token](#dashboard-admin-token)
 - [2. After netconf](#2-after-netconf)
 - [Removing the remote installation](#removing-the-remote-installation)
@@ -160,8 +161,16 @@ repository is offline. The role therefore installs the final chart release
 (7.14.0) directly from its GitHub release file. It still works, but it will
 not receive further updates.
 
-You can access the Dashboard before running `make netconf` by opening an SSH
-tunnel from your specialist computer to the host:
+### Dashboard through an SSH tunnel (port 8443)
+
+`make deploy` installs a systemd service on the host,
+`k3s-dashboard-port-forward`, that forwards `127.0.0.1:8443` to the Dashboard.
+It listens on the host's loopback address only, so port 8443 is never
+reachable from the network. It has no time limit, restarts itself if it stops
+(for example after a Dashboard pod restart), and starts at boot after K3s. It
+works with or without `make netconf`.
+
+To use it, open an SSH tunnel from your specialist computer to the host:
 
 ```sh
 ssh -L 8443:127.0.0.1:8443 <user>@<host>
@@ -170,10 +179,17 @@ ssh -L 8443:127.0.0.1:8443 <user>@<host>
 Run the SSH command in a terminal on your specialist computer and leave it
 running. In a browser on that same specialist computer, open
 <https://localhost:8443/>. The browser connects to the local end of the SSH
-tunnel, which forwards traffic to the Dashboard port-forward on the K3s host.
+tunnel, which forwards traffic to the port-forward service on the K3s host.
 Do not run `curl https://localhost:8443/` in the remote SSH shell: there,
 `localhost` refers to the K3s host. Sign in with the Dashboard admin token
 (see below).
+
+To check the service on the host:
+
+```sh
+ssh <host> systemctl is-active k3s-dashboard-port-forward   # active
+ssh <host> 'ss -ltn | grep 8443'                            # 127.0.0.1:8443 only
+```
 
 ### Dashboard admin token
 
@@ -202,11 +218,31 @@ Copy it straight from the terminal into your vault, then into the Dashboard's
 
 `make all` runs `make netconf` automatically after deployment. If you ran
 `make deploy` separately, run `make netconf` to configure the route. The
-`netconf` role routes `k3s.diezus.home.arpa` to the Dashboard using K3s's
-Traefik ingress and a self-signed certificate. In your router's local DNS,
-create an `A` record for `k3s.diezus.home.arpa` pointing to the host's
-`K3S_NODE_IP` (default `192.168.50.33`). Do not publish this record in public
-DNS. Do not forward port 443 or 6443 from the internet.
+`netconf` role routes `k3s.diezus.home.arpa` to the Dashboard through K3s's
+built-in Traefik, on port 443:
+
+- a self-signed certificate for `k3s.diezus.home.arpa`, stored as the TLS
+  secret `k3s-dashboard-tls`;
+- a Traefik `IngressRoute` named `k3s` that sends that name to the
+  Dashboard's `kubernetes-dashboard-kong-proxy` service over HTTPS;
+- a Traefik `ServersTransport` that lets Traefik accept the Dashboard's own
+  internal certificate (Traefik reads this setting from an `IngressRoute`; on
+  a standard Ingress it would be ignored and every request would return 500).
+
+In your router's local DNS, point `k3s.diezus.home.arpa` to the host's
+`K3S_NODE_IP` (default `192.168.50.33`). On an ASUS router (stock firmware),
+there is no page for custom DNS records; instead, under
+**LAN → DHCP Server**:
+
+1. set the router's **Domain Name** to `diezus.home.arpa`;
+2. under **Manually Assigned IP around the DHCP list**, reserve the host's
+   MAC address for `192.168.50.33` with **Host Name** `k3s`, and leave
+   **DNS Server** empty;
+3. click **Apply**.
+
+The reservation also keeps the host's IP fixed, which K3s needs because its
+node IP is set at install. Do not publish this record in public DNS. Do not
+forward port 443 or 6443 from the internet.
 
 If the host runs `ufw` or `firewalld`, `make netconf` opens TCP 443 (Dashboard)
 and TCP 6443 (Kubernetes API for the laptop kubeconfig). It also allows the
@@ -234,14 +270,16 @@ your device's trust store. Sign in with the
 ## Removing the remote installation
 
 `make clean` runs the separate cleanup Makefile and playbook against the same
-host selected by `K3S_HOST` or `INVENTORY`. It removes the netconf Ingress,
-Dashboard TLS secret, Traefik ServersTransport, and generated certificate
-files, then uninstalls K3s and deletes its cluster data, including the
-Kubernetes Dashboard and other workloads. It also removes the role-installed
-Helm binary and download artifacts, and the SSH user's `~/.kube/config` on the
-host (only if it points at the local K3s API server; any other kubeconfig is
-left alone) together with the `KUBECONFIG` block in that user's `~/.bashrc`. Python 3 is removed only when the role
-recorded that it bootstrapped Python on the host. OS packages such as `curl`,
+host selected by `K3S_HOST` or `INVENTORY`. It removes the netconf
+`IngressRoute` (and the `Ingress` that earlier versions created), the Dashboard
+TLS secret, the Traefik ServersTransport and the generated certificate files.
+It stops and removes the `k3s-dashboard-port-forward` service, then uninstalls
+K3s and deletes its cluster data, including the Kubernetes Dashboard and other
+workloads. It also removes the role-installed Helm binary and download
+artifacts, and the SSH user's `~/.kube/config` on the host (only if it points
+at the local K3s API server; any other kubeconfig is left alone) together with
+the `KUBECONFIG` block in that user's `~/.bashrc`. Python 3 is removed only
+when the role recorded that it bootstrapped Python on the host. OS packages such as `curl`,
 `ca-certificates` and `openssl` are left installed, since other software
 depends on them.
 
