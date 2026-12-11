@@ -205,10 +205,25 @@ starting with `eyJ`, valid for 24 hours.
 > screenshots that show it. If it leaks, run `make clean` and redeploy, or
 > delete and recreate the `admin-user` service account to revoke it.
 
-To get a new token after it expires:
+The token **expires after 24 hours**. To get a new one, log in to the K3s
+host and generate it there:
 
 ```sh
-ssh -t <host> 'sudo k3s kubectl -n kubernetes-dashboard create token admin-user --duration 24h'
+ssh <user>@<hostname>
+```
+
+On the host (for example `diezus@tomis`), define an alias once (add it to
+`~/.bashrc` to keep it) and run it:
+
+```sh
+alias dash-token='kubectl -n kubernetes-dashboard create token admin-user --duration 24h'
+dash-token
+```
+
+Or in one step from the laptop:
+
+```sh
+ssh -t <user>@<hostname> 'sudo k3s kubectl -n kubernetes-dashboard create token admin-user --duration 24h'
 ```
 
 Copy it straight from the terminal into your vault, then into the Dashboard's
