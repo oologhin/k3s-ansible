@@ -1,0 +1,104 @@
+---
+# Initializes a new vault and unseals a sealed one. Sets ca_token.
+#
+# The keys and the root token are shown once on this terminal and are never
+# written to a file, here or on the host. They are passed on stdin, never as
+# arguments. no_log keeps them out of Ansible's output and the host's journal.
+- name: Initialize the vault
+  ansible.builtin.command:
+    argv: "{{ ca_exec + ['bao', 'operator', 'init', '-format=json'] }}"
+  register: ca_init
+  changed_when: true
+  failed_when: false
+  no_log: true
+  when: not ca_state.initialized
+
+- name: Stop if the vault could not be initialized
+  ansible.builtin.fail:
+    msg: "{{ ca_init.stderr }}"
+  when: ca_init.rc | default(0) != 0
+
+- name: Show the unseal keys and root token ONCE - save them now
+  vars:
+    ca_new: "{{ ca_init.stdout | from_json }}"
+  ansible.builtin.pause:
+    prompt: |
+
+      ==================== SAVE THIS NOW, IT IS NOT SHOWN AGAIN ====================
+      {% for key in ca_new.unseal_keys_b64 %}
+      Unseal key {{ loop.index }}: {{ key }}
+      {% endfor %}
+
+      Root token:   {{ ca_new.root_token }}
+
+      Store all of it in your password manager. Any {{ ca_new.unseal_threshold }} keys open the vault after a
+      restart. Without them everything in it is lost: nobody can recover it.
+      ===============================================================================
+      Press Enter once it is saved
+  no_log: true
+  when: ca_init is not skipped
+
+- name: Ask for the unseal keys
+  ansible.builtin.pause:
+    prompt: "The vault is sealed. Unseal key {{ item }} of {{ ca_state.t }}, each one different"
+    echo: false
+  loop: "{{ range(ca_state.progress + 1, ca_state.t + 1) | list }}"
+  register: ca_typed_keys
+  no_log: true
+  when:
+    - ca_state.initialized
+    - ca_state.sealed
+
+- name: Unseal the vault
+  vars:
+    ca_keys: >-
+      {{ (ca_init.stdout | from_json).unseal_keys_b64[:(ca_init.stdout | from_json).unseal_threshold]
+         if ca_init is not skipped
+         else ca_typed_keys.results | default([]) | map(attribute='user_input') | map('trim') | list }}
+  ansible.builtin.command:
+    argv: "{{ ca_exec + ['bao', 'write', 'sys/unseal', 'key=-'] }}"
+    stdin: "{{ item }}"
+    stdin_add_newline: false
+  loop: "{{ ca_keys }}"
+  register: ca_unseal
+  changed_when: true
+  failed_when: false
+  no_log: true
+  when: ca_state.sealed
+
+# /sys/health answers 200 only once the vault is unsealed and active.
+- name: Wait for the vault to be ready
+  ansible.builtin.command:
+    argv: "{{ ca_exec + ['wget', '-q', '-O-', 'http://127.0.0.1:8200/v1/sys/health'] }}"
+  register: ca_health
+  until: ca_health.rc == 0
+  retries: 10
+  delay: 2
+  changed_when: false
+  failed_when: false
+
+- name: Stop if the vault is still sealed
+  ansible.builtin.fail:
+    msg: >-
+      The vault did not open. A key was wrong or entered twice: run `make ca` again
+      and give {{ ca_state.t }} different keys.
+  when: ca_health.rc != 0
+
+- name: Ask for the OpenBao token
+  ansible.builtin.pause:
+    prompt: "OpenBao token (root or admin)"
+    echo: false
+  register: ca_typed_token
+  no_log: true
+  when: ca_init is skipped
+
+- name: Use that token
+  ansible.builtin.set_fact:
+    ca_token: "{{ (ca_init.stdout | from_json).root_token if ca_init is not skipped else ca_typed_token.user_input | default('') | trim }}"
+  no_log: true
+
+- name: Require an OpenBao token
+  ansible.builtin.assert:
+    that: ca_token | length > 0
+    fail_msg: No OpenBao token given.
+    quiet: true

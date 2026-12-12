@@ -8,10 +8,11 @@ ANSIBLE_PLAYBOOK ?= ansible-playbook
 # make ping K3S_HOST=192.168.1.20 K3S_USER=ubuntu ASK_SSH_PASS=1
 
 # ---- Settings ----
-# Any name that works with `ssh <name>`
-K3S_HOST     ?= tomis
-# Optional remote SSH username; otherwise SSH/Ansible defaults apply
-K3S_USER     ?=
+# Any name or address that works with `ssh <name>`. Default: tomis on the LAN.
+# Away from home: K3S_HOST=100.104.165.48 (Tailscale, see the README).
+K3S_HOST     ?= 192.168.50.33
+# Remote SSH username. Set K3S_USER= (empty) to use the SSH/Ansible default
+K3S_USER     ?= diezus
 # Set to 1 to have Ansible prompt for an SSH password instead of relying on keys
 ASK_SSH_PASS ?= 0
 # sudo program Ansible uses on the host. Ubuntu 25.10+ defaults to sudo-rs,
@@ -23,7 +24,7 @@ BECOME_EXE   ?= sudo.ws
 CLUSTER_NAME ?= metamorphosis
 # Node IP for k3s (empty = auto-detect)
 K3S_NODE_IP  ?= 192.168.50.33
-# Internal DNS domain used by the netconf and dns roles
+# Internal DNS domain used by the netconf, dns, vault and ca roles
 DOMAIN       ?= diezus.home.arpa
 # Optional source network allowed through the host firewall (e.g. 192.168.50.0/24);
 # empty = any source. Used by netconf only when ufw or firewalld is active.
@@ -31,12 +32,14 @@ FIREWALL_SOURCE ?=
 # DNS server that `make dns` forwards every name outside DOMAIN to (the router)
 DNS_UPSTREAM ?= 192.168.50.1
 
-# Inline inventory: "tomis," (trailing comma = host list, not a file).
+# Inline inventory: "<host>," (trailing comma = host list, not a file).
 # For multi-node later: make deploy INVENTORY=inventory/metamorphosis.ini
 INVENTORY ?= $(K3S_HOST),
 PLAYBOOK  := playbooks/k3s_pb.yml
 NETCONF_PLAYBOOK := playbooks/netconf.yml
 DNS_PLAYBOOK := playbooks/dns.yml
+VAULT_PLAYBOOK := playbooks/vault.yml
+CA_PLAYBOOK := playbooks/ca.yml
 VARS      := -e cluster_name=$(CLUSTER_NAME) $(if $(K3S_NODE_IP),-e k3s_node_ip=$(K3S_NODE_IP))
 DNS_VARS  := -e "domain=$(DOMAIN)" -e "dns_upstream=$(DNS_UPSTREAM)"
 SSH_ARGS  := $(if $(K3S_USER),-u "$(K3S_USER)") $(if $(filter 1,$(ASK_SSH_PASS)),-k) $(if $(BECOME_EXE),-e ansible_become_exe=$(BECOME_EXE))
@@ -75,11 +78,24 @@ netconf: laptop-deps  ## configure Dashboard ingress and local HTTPS
 dns: install_ansible  ## (re)deploy only the LAN DNS server; needs make deploy first
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(DNS_PLAYBOOK) $(VARS) $(DNS_VARS) -K
 
+vault: install_ansible  ## deploy the OpenBao vault; needs make deploy first
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(VAULT_PLAYBOOK) -e "domain=$(DOMAIN)" -K
+
+ca: install_ansible  ## initialize/unseal the vault and make it the CA for *.diezus.home.arpa
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(CA_PLAYBOOK) -e "domain=$(DOMAIN)" -K
+	@$(MAKE) --no-print-directory trust-ca
+
+CA: ca
+
+# Not an Ansible task: sudo here needs this laptop's password, not the host's.
+trust-ca:  ## make this laptop trust the CA (make ca already does it)
+	@./roles/ca/files/trust-on-laptop.sh add "$(DOMAIN)"
+
 clean: laptop-deps  ## uninstall K3s and remove remote cluster data
 	$(MAKE) --no-print-directory -f Makefile.clean clean \
-		INVENTORY="$(INVENTORY)" SSH_ARGS='$(SSH_ARGS)'
+		INVENTORY="$(INVENTORY)" SSH_ARGS='$(SSH_ARGS)' DOMAIN="$(DOMAIN)"
 
-.PHONY: all help laptop-deps ping check deploy netconf dns clean install_ansible
+.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca clean install_ansible
 
 # The playbook requires this collection on the specialist laptop.
 install_ansible: laptop-deps  ## install Ansible and required collections on this laptop

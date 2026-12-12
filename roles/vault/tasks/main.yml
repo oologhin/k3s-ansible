@@ -1,0 +1,112 @@
+---
+# Deploys OpenBao. Expects K3s and Helm from `make deploy`. It does NOT
+# initialize or unseal it; `make ca` (roles/ca) does, as it needs someone at the
+# terminal to save the keys.
+- name: Look for K3s and Helm from make deploy
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/local/bin/k3s
+    - /usr/local/bin/helm
+  register: vault_prereqs
+
+- name: Stop if K3s or Helm is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ vault_prereqs.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}
+      not found on the host. `make vault` needs an existing cluster: run `make deploy` first.
+  when: vault_prereqs.results | rejectattr('stat.exists') | list | length > 0
+
+- name: Deploy OpenBao
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  block:
+    - name: Check that the StorageClass exists
+      ansible.builtin.command:
+        argv: [kubectl, get, storageclass, "{{ vault_storage_class }}"]
+      changed_when: false
+      check_mode: false
+
+    - name: Create the vault settings directory
+      ansible.builtin.file:
+        path: "{{ vault_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Write the openbao chart values
+      ansible.builtin.template:
+        src: values.yaml.j2
+        dest: "{{ vault_dir }}/values.yaml"
+        mode: "0600"
+      register: vault_values
+
+    - name: Look up the installed openbao release
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - list
+          - --namespace
+          - "{{ vault_namespace }}"
+          - --filter
+          - "^{{ vault_release }}$"
+          - --output
+          - json
+      register: vault_release_list
+      changed_when: false
+      check_mode: false
+
+    # No --wait: the pod only becomes Ready once OpenBao is unsealed by hand.
+    - name: Install or upgrade openbao {{ vault_chart_version }}
+      vars:
+        vault_current: "{{ (vault_release_list.stdout | from_json) | first | default({}) }}"
+      when: >-
+        vault_values is changed
+        or vault_current.get('chart', '') != 'openbao-' ~ vault_chart_version
+        or vault_current.get('status', '') != 'deployed'
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - upgrade
+          - --install
+          - "{{ vault_release }}"
+          - "{{ vault_chart_url }}"
+          - --namespace
+          - "{{ vault_namespace }}"
+          - --values
+          - "{{ vault_dir }}/values.yaml"
+      changed_when: true
+
+    # `bao status` exits 0 when unsealed and 2 when sealed or not initialized;
+    # anything else means the server does not answer yet.
+    - name: Wait for the OpenBao server to answer
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --namespace
+          - "{{ vault_namespace }}"
+          - exec
+          - "{{ vault_release }}-0"
+          - --container
+          - openbao
+          - --
+          - bao
+          - status
+          - -format=json
+      register: vault_status
+      until: vault_status.rc in [0, 2] and vault_status.stdout is search('"sealed"')
+      retries: 36
+      delay: 5
+      changed_when: false
+      failed_when: vault_status.rc not in [0, 2] or vault_status.stdout is not search('"sealed"')
+      when: not ansible_check_mode
+
+- name: Show the OpenBao state and what to do next
+  vars:
+    vault_state: "{{ vault_status.stdout | from_json }}"
+  ansible.builtin.debug:
+    msg: >-
+      {% if not vault_state.initialized %}NOT INITIALIZED. Next: `make ca`. It shows the unseal keys and root token once; have your password manager ready.
+      {% elif vault_state.sealed %}SEALED. Next: `make ca`. It asks for {{ vault_state.t }} of your unseal keys.
+      {% else %}Ready: https://{{ vault_fqdn }}/{% endif %}
+  when: not ansible_check_mode

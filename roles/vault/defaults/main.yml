@@ -1,0 +1,22 @@
+---
+# OpenBao (open-source fork of HashiCorp Vault) on K3s.
+# https://openbao.org/docs/platform/k8s/helm/
+domain: diezus.home.arpa
+vault_fqdn: "vault.{{ domain }}"
+
+vault_release: openbao
+vault_namespace: default
+# Chart 0.30.8 ships OpenBao v2.7.3 (the chart's default image tag).
+vault_chart_version: 0.30.8
+vault_chart_url: "https://github.com/openbao/openbao-helm/releases/download/openbao-{{ vault_chart_version }}/openbao-{{ vault_chart_version }}.tgz"
+
+# Data volume. K3s's built-in local-path StorageClass creates it under
+# /var/lib/rancher/k3s/storage on the host; nothing to define by hand.
+# local-path does not enforce the size: the vault can grow past it without any
+# change here. Do not edit either setting once the vault is deployed, `make
+# vault` would fail (StatefulSet volumes are immutable); see the README.
+vault_storage_class: local-path
+vault_storage_size: 512Mi
+
+# Chart values on the host.
+vault_dir: /etc/rancher/k3s/vault
