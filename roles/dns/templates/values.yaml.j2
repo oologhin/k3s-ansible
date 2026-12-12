@@ -1,0 +1,54 @@
+# Managed by Ansible (roles/dns). Values for the k8s-gateway chart {{ dns_chart_version }}.
+image:
+  repository: {{ dns_image_repository }}
+  tag: "{{ dns_image_tag }}"
+
+# Published on {{ dns_address }}, UDP and TCP 53, through the Service's
+# externalIPs (kube-proxy matches only that address). Not ServiceLB: its
+# hostPort rule DNATs port 53 on *every* local address, including
+# systemd-resolved's 127.0.0.53, which takes the host's own DNS away.
+serviceType: ClusterIP
+service:
+  externalIPs:
+    - {{ dns_address }}
+
+servers:
+  - zones:
+      - zone: .
+        use_tcp: true
+    port: 53
+    plugins:
+      - name: errors
+      # Log only NXDOMAIN/NODATA answers and errors (handy when debugging a name).
+      - name: log
+        configBlock: |-
+          class denial error
+      - name: health
+        configBlock: |-
+          lameduck 10s
+      - name: ready
+      # Static cluster records. CoreDNS runs `hosts` before k8s_gateway; names
+      # it does not know fall through. /dev/null keeps the pod's /etc/hosts out.
+      - name: hosts
+        parameters: /dev/null {{ domain }}
+        configBlock: |-
+{% for r in dns_cluster_records %}
+          {{ r.address }} {{ r.name }}.{{ domain }}
+{% endfor %}
+          ttl {{ dns_ttl }}
+          fallthrough
+      - name: k8s_gateway
+        parameters: {{ domain }}
+        configBlock: |-
+          resources {{ dns_resources_effective | join(' ') }}
+          ttl {{ dns_ttl }}
+          loadBalancerAddressPreference ip
+      - name: prometheus
+        parameters: 0.0.0.0:9153
+      - name: forward
+        parameters: . {{ dns_upstream }}
+      - name: cache
+        parameters: "30"
+      - name: loop
+      - name: reload
+      - name: loadbalance

@@ -5,7 +5,7 @@ SSH_ARGS ?=
 .PHONY: clean
 
 clean:
-	@printf 'WARNING: this removes K3s and all cluster data, netconf resources and certificates, and Helm from %s.\n' "$(INVENTORY)"
+	@printf 'WARNING: this removes K3s and all cluster data, the LAN DNS server (k8s_gateway), netconf resources and certificates, and Helm from %s.\n' "$(INVENTORY)"
 	@printf 'Type CLEAN to continue: '; \
 	read -r confirmation; \
 	if [ "$$confirmation" != "CLEAN" ]; then \

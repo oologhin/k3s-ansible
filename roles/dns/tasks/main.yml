@@ -1,0 +1,151 @@
+---
+# Deploys k8s_gateway as the LAN DNS server for *.{{ domain }}. Expects K3s and
+# Helm from `make deploy`. Changes nothing on the host apart from the values
+# file under {{ dns_values_dir }}.
+- name: Require the address to publish DNS on
+  ansible.builtin.assert:
+    that: dns_address | length > 0
+    fail_msg: dns_address is empty; set K3S_NODE_IP (the Makefile passes it as k3s_node_ip).
+
+- name: Look for K3s and Helm from make deploy
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/local/bin/k3s
+    - /usr/local/bin/helm
+  register: dns_prereqs
+
+- name: Stop if K3s or Helm is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ dns_prereqs.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}
+      not found on the host. `make dns` needs an existing cluster: run `make deploy` first
+      (it also deploys DNS at the end).
+  when: dns_prereqs.results | rejectattr('stat.exists') | list | length > 0
+
+- name: Check for the Gateway API HTTPRoute CRD
+  ansible.builtin.command:
+    argv: [kubectl, get, crd, httproutes.gateway.networking.k8s.io]
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: dns_httproute_crd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Watch HTTPRoute only if its CRD is installed
+  ansible.builtin.set_fact:
+    dns_resources_effective: >-
+      {{ dns_resources if dns_httproute_crd.rc == 0
+         else dns_resources | reject('equalto', 'HTTPRoute') | list }}
+
+- name: Create the DNS values directory
+  ansible.builtin.file:
+    path: "{{ dns_values_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Write the k8s-gateway chart values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: "{{ dns_values_dir }}/values.yaml"
+    mode: "0600"
+  register: dns_values
+
+- name: Look up the installed k8s-gateway release
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/helm
+      - list
+      - --namespace
+      - "{{ dns_namespace }}"
+      - --filter
+      - "^{{ dns_release }}$"
+      - --output
+      - json
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: dns_release_list
+  changed_when: false
+  check_mode: false
+
+# Earlier versions published DNS through ServiceLB (type LoadBalancer), whose
+# hostPort rule also captured the host's 127.0.0.53. Delete such a Service so
+# Helm recreates it as ClusterIP with externalIPs.
+- name: Remove an old LoadBalancer DNS Service
+  ansible.builtin.shell: |
+    t=$(kubectl -n {{ dns_namespace }} get service {{ dns_release }} -o jsonpath='{.spec.type}' 2>/dev/null)
+    if [ "$t" = LoadBalancer ]; then
+      kubectl -n {{ dns_namespace }} delete service {{ dns_release }} --wait=true
+      echo DNS_LB_SERVICE_REMOVED
+    fi
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  register: dns_old_lb
+  changed_when: "'DNS_LB_SERVICE_REMOVED' in dns_old_lb.stdout"
+
+- name: Install or upgrade k8s-gateway {{ dns_chart_version }} (image {{ dns_image_tag }})
+  vars:
+    dns_current: "{{ (dns_release_list.stdout | from_json) | first | default({}) }}"
+  when: >-
+    dns_values is changed
+    or dns_old_lb is changed
+    or dns_current.get('chart', '') != 'k8s-gateway-' ~ dns_chart_version
+    or dns_current.get('status', '') != 'deployed'
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/helm
+      - upgrade
+      - --install
+      - "{{ dns_release }}"
+      - "{{ dns_chart }}"
+      - --version
+      - "{{ dns_chart_version }}"
+      - --namespace
+      - "{{ dns_namespace }}"
+      - --values
+      - "{{ dns_values_dir }}/values.yaml"
+      - --wait
+      - --timeout
+      - 5m
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  changed_when: true
+
+# helm --wait can return before the pod is running; fail here instead.
+- name: Wait for the k8s-gateway pod to be running
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --namespace
+      - "{{ dns_namespace }}"
+      - rollout
+      - status
+      - deployment/{{ dns_release }}
+      - --timeout=180s
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  changed_when: false
+  # In check mode nothing was installed, so there may be nothing to wait for.
+  when: not ansible_check_mode
+
+# Report only: dig is not always installed on the host.
+- name: Query the DNS server from the host
+  ansible.builtin.shell: |
+    command -v dig >/dev/null || { echo "dig not installed on the host; skipped"; exit 0; }
+    for n in {{ dns_cluster_records | map(attribute='name') | map('regex_replace', '$', '.' ~ domain) | join(' ') }} nope.{{ domain }} example.com; do
+      printf '%-32s %s\n' "$n" "$(dig @{{ dns_address }} "$n" +time=2 +tries=1 | awk '/status:/{s=$6} /^[^;].*IN[ \t]+A[ \t]/{a=a" "$NF} END{print s a}')"
+    done
+  args:
+    executable: /bin/bash
+  register: dns_check
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Show DNS answers
+  ansible.builtin.debug:
+    msg: "{{ dns_check.stdout_lines }}"
+  when: not ansible_check_mode

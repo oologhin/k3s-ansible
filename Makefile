@@ -23,18 +23,22 @@ BECOME_EXE   ?= sudo.ws
 CLUSTER_NAME ?= metamorphosis
 # Node IP for k3s (empty = auto-detect)
 K3S_NODE_IP  ?= 192.168.50.33
-# Internal DNS domain used by the netconf role
+# Internal DNS domain used by the netconf and dns roles
 DOMAIN       ?= diezus.home.arpa
 # Optional source network allowed through the host firewall (e.g. 192.168.50.0/24);
 # empty = any source. Used by netconf only when ufw or firewalld is active.
 FIREWALL_SOURCE ?=
+# DNS server that `make dns` forwards every name outside DOMAIN to (the router)
+DNS_UPSTREAM ?= 192.168.50.1
 
 # Inline inventory: "tomis," (trailing comma = host list, not a file).
 # For multi-node later: make deploy INVENTORY=inventory/metamorphosis.ini
 INVENTORY ?= $(K3S_HOST),
 PLAYBOOK  := playbooks/k3s_pb.yml
 NETCONF_PLAYBOOK := playbooks/netconf.yml
+DNS_PLAYBOOK := playbooks/dns.yml
 VARS      := -e cluster_name=$(CLUSTER_NAME) $(if $(K3S_NODE_IP),-e k3s_node_ip=$(K3S_NODE_IP))
+DNS_VARS  := -e "domain=$(DOMAIN)" -e "dns_upstream=$(DNS_UPSTREAM)"
 SSH_ARGS  := $(if $(K3S_USER),-u "$(K3S_USER)") $(if $(filter 1,$(ASK_SSH_PASS)),-k) $(if $(BECOME_EXE),-e ansible_become_exe=$(BECOME_EXE))
 
 .DEFAULT_GOAL := all
@@ -60,19 +64,22 @@ ping: laptop-deps  ## check Ansible can reach the node
 	ansible all -i "$(INVENTORY)" $(SSH_ARGS) -m ping
 
 check: install_ansible  ## dry run against an existing install (run deploy first)
-	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(PLAYBOOK) $(VARS) --check --diff -K
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(PLAYBOOK) $(VARS) $(DNS_VARS) --check --diff -K
 
-deploy: install_ansible  ## prepare this laptop and install k3s on the node
-	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(PLAYBOOK) $(VARS) -K
+deploy: install_ansible  ## install k3s, the Dashboard and the LAN DNS (k8s_gateway)
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(PLAYBOOK) $(VARS) $(DNS_VARS) -K
 
 netconf: laptop-deps  ## configure Dashboard ingress and local HTTPS
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(NETCONF_PLAYBOOK) -e "domain=$(DOMAIN)" -e "netconf_firewall_source=$(FIREWALL_SOURCE)" -K
+
+dns: install_ansible  ## (re)deploy only the LAN DNS server; needs make deploy first
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(DNS_PLAYBOOK) $(VARS) $(DNS_VARS) -K
 
 clean: laptop-deps  ## uninstall K3s and remove remote cluster data
 	$(MAKE) --no-print-directory -f Makefile.clean clean \
 		INVENTORY="$(INVENTORY)" SSH_ARGS='$(SSH_ARGS)'
 
-.PHONY: all help laptop-deps ping check deploy netconf clean install_ansible
+.PHONY: all help laptop-deps ping check deploy netconf dns clean install_ansible
 
 # The playbook requires this collection on the specialist laptop.
 install_ansible: laptop-deps  ## install Ansible and required collections on this laptop
