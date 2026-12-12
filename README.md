@@ -2,11 +2,11 @@
 
 > **As a** specialist with a laptop and SSH access to a Linux host,\
 > **I want** to run a single `make` command\
-> **so that** K3s and the Kubernetes Dashboard are installed and reachable at `https://k3s.diezus.home.arpa/` with nothing to install by hand on the host.
+> **so that** K3s, the Kubernetes Dashboard and a LAN DNS server for `*.diezus.home.arpa` are installed, and the Dashboard is reachable at `https://k3s.diezus.home.arpa/`, with nothing to install by hand on the host.
 
 Run this project from your specialist computer. Ansible connects to the host
-over SSH and installs K3s and the Kubernetes Dashboard. Python 3 is installed
-on the host first if it is missing.
+over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
+(k8s_gateway). Python 3 is installed on the host first if it is missing.
 
 ## Table of contents
 
@@ -18,6 +18,10 @@ on the host first if it is missing.
   - [Dashboard through an SSH tunnel (port 8443)](#dashboard-through-an-ssh-tunnel-port-8443)
   - [Dashboard admin token](#dashboard-admin-token)
 - [2. After netconf](#2-after-netconf)
+- [3. LAN DNS (`make dns`)](#3-lan-dns-make-dns)
+  - [Publishing a name from an application project](#publishing-a-name-from-an-application-project)
+  - [Testing that a new name is published (do this after every DNS change)](#testing-that-a-new-name-is-published-do-this-after-every-dns-change)
+  - [Debugging a name with dig](#debugging-a-name-with-dig)
 - [Removing the remote installation](#removing-the-remote-installation)
 - [On the specialist computer](#on-the-specialist-computer)
 - [Suggested test order](#suggested-test-order)
@@ -28,7 +32,7 @@ on the host first if it is missing.
 flowchart LR
   subgraph laptop["💻 Your specialist laptop"]
     direction TB
-    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b><br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
+    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
     tools["Ansible · Python · SSH client"]
     action --> tools
   end
@@ -36,7 +40,7 @@ flowchart LR
   subgraph host["🖥️ Your K3s host"]
     direction TB
     python["Python 3<br/>(installed if missing)"]
-    cluster["K3s + Dashboard<br/>k3s.diezus.home.arpa"]
+    cluster["K3s + Dashboard<br/>k3s.diezus.home.arpa<br/>DNS for *.diezus.home.arpa (UDP/TCP 53)"]
     python --> cluster
   end
 
@@ -79,8 +83,8 @@ make ping K3S_HOST=192.168.1.20 K3S_USER=ubuntu ASK_SSH_PASS=1
 `K3S_HOST` defaults to `tomis`. `K3S_USER` is optional when your SSH
 configuration already selects the right username. `ASK_SSH_PASS=1` enables the
 password prompt; omit it to use key-based authentication. These connection
-options also apply to `make check`, `make deploy`, `make netconf`, and
-`make clean`.
+options also apply to `make check`, `make deploy`, `make netconf`,
+`make dns`, and `make clean`.
 
 ## Settings
 
@@ -92,7 +96,8 @@ options also apply to `make check`, `make deploy`, `make netconf`, and
 | `BECOME_EXE` | `sudo.ws` | sudo program used on the host. Ubuntu 25.10+ uses `sudo-rs` by default, which makes Ansible time out waiting for the password prompt; `sudo.ws` is the classic sudo Ubuntu still ships. Set `BECOME_EXE=` (empty) for hosts that don't have `sudo.ws` |
 | `CLUSTER_NAME` | `metamorphosis` | Cluster name: the cluster, context and user name in the laptop kubeconfig `~/.kube/<CLUSTER_NAME>.yaml` and in the SSH user's `~/.kube/config` on the host |
 | `K3S_NODE_IP` | `192.168.50.33` | Node IP passed to K3s (`--node-ip`) and used as the API address in the laptop kubeconfig; empty = auto-detect and use `K3S_HOST` |
-| `DOMAIN` | `diezus.home.arpa` | Internal DNS domain for `make netconf` |
+| `DOMAIN` | `diezus.home.arpa` | Internal DNS domain, used by `make netconf` and by the DNS server (`make deploy`, `make dns`) |
+| `DNS_UPSTREAM` | `192.168.50.1` | DNS server that every name outside `DOMAIN` is forwarded to (the home router) |
 | `FIREWALL_SOURCE` | *(any)* | Source network allowed through the host firewall, e.g. `192.168.50.0/24` |
 
 `K3S_NODE_IP` must be an address of `K3S_HOST`. The node IP and options are
@@ -111,8 +116,9 @@ existing install.
 ## 1. After deploy
 
 Bare `make` (equivalent to `make all`) runs `make deploy` first, then
-`make netconf` to configure the internal HTTPS route. `make deploy` by itself
-installs only K3s and the Dashboard; `make netconf` by itself only configures
+`make netconf` to configure the internal HTTPS route. `make deploy` installs
+K3s and the Dashboard and, as its last step, the LAN DNS server (see
+[3. LAN DNS](#3-lan-dns-make-dns)); `make netconf` by itself only configures
 the route and expects K3s to be installed already. Run `make help` to list
 targets.
 
@@ -282,10 +288,157 @@ self-signed, the browser will warn that it is not trusted unless you add it to
 your device's trust store. Sign in with the
 [Dashboard admin token](#dashboard-admin-token) from your vault.
 
+## 3. LAN DNS (`make dns`)
+
+`make deploy` ends by deploying a DNS server for `*.diezus.home.arpa` on the
+cluster: [k8s_gateway](https://github.com/k8s-gateway/k8s_gateway), a CoreDNS
+build that answers from the hostnames of Kubernetes objects. `make dns` runs
+only that step again, for example after changing its settings. It needs an
+existing cluster: run before `make deploy`, it stops and says so.
+
+What the `dns` role sets up:
+
+- Helm release `k8s-gateway` in the `default` namespace, chart 4.0.1 from
+  `oci://codeberg.org/k8s-gateway/charts/k8s-gateway`, image
+  `codeberg.org/k8s-gateway/k8s_gateway:1.12.0` (both pinned in
+  `roles/dns/defaults/main.yml`). Its values are written to
+  `/etc/rancher/k3s/dns/values.yaml` on the host; the release is upgraded
+  only when they or the chart version change.
+- It answers for `DOMAIN` from the hosts of **Ingresses**, **LoadBalancer
+  Services** and **Gateway API HTTPRoutes** (HTTPRoute only if its CRD is
+  installed; K3s ships it) in **all namespaces**, with a read-only
+  ClusterRole (get/list/watch). Records have a 30-second TTL.
+- Every name outside `DOMAIN` is forwarded to `DNS_UPSTREAM` (the router), so
+  the server is safe to use as a general resolver.
+- It is published on `K3S_NODE_IP` (`192.168.50.33`), UDP and TCP port 53,
+  through the Service's `externalIPs` (kube-proxy matches only that address).
+  It deliberately does **not** use K3s's ServiceLB (a `LoadBalancer`
+  Service): ServiceLB's port rule catches port 53 on *every* local address,
+  including systemd-resolved's `127.0.0.53`, so the host itself loses DNS
+  (and cannot even pull the DNS server's image). On the host,
+  systemd-resolved listens only on `127.0.0.53`/`127.0.0.54`, so port 53 on
+  the LAN address is free.
+- **The Dashboard name.** The Dashboard is routed by a Traefik
+  `IngressRoute` (see [2. After netconf](#2-after-netconf)), which
+  k8s_gateway does not read. Converting it to a standard Ingress would need
+  the Dashboard chart changed (Traefik ignores the ServersTransport on an
+  Ingress, and earlier versions returned 500 that way), so the role adds a
+  static record instead: `k3s.diezus.home.arpa -> K3S_NODE_IP`
+  (`dns_cluster_records` in `roles/dns/defaults/main.yml`). This list is
+  only for names that belong to the cluster project itself. Application
+  names never go here.
+
+At the end, `make dns` (and `make deploy`) queries the server from the host
+with `dig` (if installed) and prints the answers for the static names,
+a missing name and `example.com`.
+
+For LAN devices to use it, the router must send `diezus.home.arpa` queries to
+`192.168.50.33`. Once that works, the router's own `k3s` host-name entry is
+no longer needed for name resolution (keep the DHCP reservation itself: it
+pins the host's IP).
+
+### Publishing a name from an application project
+
+To publish a name, **create an Ingress with that host in your own namespace;
+nothing changes in this repository.** k8s_gateway watches all namespaces and
+answers for the new name within seconds, with the address Traefik publishes
+(`192.168.50.33`):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: myapp
+  namespace: myapp          # your own namespace
+spec:
+  ingressClassName: traefik # the default class, may be omitted
+  rules:
+    - host: myapp.diezus.home.arpa
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: myapp
+                port:
+                  number: 80
+```
+
+A Gateway API `HTTPRoute` with `hostnames:` works the same way, and so does a
+`LoadBalancer` Service (as `<service>.<namespace>.diezus.home.arpa`, or any
+name set in its `coredns.io/hostname` annotation). Deleting the object removes
+the name. Traefik `IngressRoute` objects are **not** read: use an Ingress or
+HTTPRoute for the name, even if routing is done by an IngressRoute.
+
+### Testing that a new name is published (do this after every DNS change)
+
+> [!IMPORTANT]
+> Run this test after `make deploy`, after `make dns`, and after any change
+> to the DNS settings. It proves the split this setup relies on: an
+> application project publishes a name just by creating an Ingress in its own
+> namespace, with **no** change to k8s_gateway and no `make dns`.
+
+On the host (`ssh <host>`) or any machine with the cluster kubeconfig:
+
+1. Create a throwaway namespace and an Ingress with host
+   `test.diezus.home.arpa`. The backend `dummy` does not need to exist:
+   k8s_gateway only reads the Ingress host and the address Traefik gives it.
+
+   ```sh
+   kubectl create namespace dns-test
+   kubectl -n dns-test create ingress test --rule="test.diezus.home.arpa/*=dummy:80"
+   ```
+
+2. Wait until Traefik gives the Ingress an address, then ask the DNS server:
+
+   ```sh
+   kubectl -n dns-test get ingress test               # ADDRESS: 192.168.50.33 after a few seconds
+   dig @192.168.50.33 test.diezus.home.arpa +short    # expect 192.168.50.33
+   ```
+
+   It must answer within seconds, without redeploying anything.
+
+3. Delete the namespace and confirm the name is gone:
+
+   ```sh
+   kubectl delete namespace dns-test
+   sleep 35                                           # the DNS server caches answers for 30 s
+   dig @192.168.50.33 test.diezus.home.arpa           # status: NXDOMAIN
+   ```
+
+If step 2 does not answer, see [Debugging a name with dig](#debugging-a-name-with-dig).
+
+### Debugging a name with dig
+
+Ask the cluster's DNS server directly, from any machine on the LAN:
+
+```sh
+dig @192.168.50.33 myapp.diezus.home.arpa +short   # expect 192.168.50.33
+dig @192.168.50.33 k3s.diezus.home.arpa +short     # Dashboard (static record)
+dig @192.168.50.33 nope.diezus.home.arpa           # status: NXDOMAIN
+dig @192.168.50.33 example.com +short              # answered through the router
+dig myapp.diezus.home.arpa +short                  # through the router: proves the router forwards
+```
+
+If a name does not resolve:
+
+```sh
+kubectl get ingress -A                    # is the host listed, with ADDRESS 192.168.50.33?
+kubectl -n default get svc k8s-gateway    # TYPE ClusterIP, EXTERNAL-IP 192.168.50.33
+kubectl -n default logs deploy/k8s-gateway   # logs NXDOMAIN answers and errors
+```
+
+An Ingress without an `ADDRESS` (no `status.loadBalancer`) is not published:
+check its `ingressClassName`. If `dig @192.168.50.33` works but a plain `dig`
+does not, the router is not forwarding the domain yet, or the client caches
+an old answer.
+
 ## Removing the remote installation
 
 `make clean` runs the separate cleanup Makefile and playbook against the same
-host selected by `K3S_HOST` or `INVENTORY`. It removes the netconf
+host selected by `K3S_HOST` or `INVENTORY`. It uninstalls the LAN DNS
+server (Helm release `k8s-gateway` and `/etc/rancher/k3s/dns`). It removes the netconf
 `IngressRoute` (and the `Ingress` that earlier versions created), the Dashboard
 TLS secret, the Traefik ServersTransport and the generated certificate files.
 It stops and removes the `k3s-dashboard-port-forward` service, then uninstalls
@@ -303,7 +456,8 @@ kubeconfig in `~/.kube/` on your specialist computer; remove those by hand if
 you no longer need them.
 
 This is destructive and requires typing `CLEAN` to confirm. Remove the local
-DNS record from your router separately; `make clean` cannot change router DNS.
+DNS record and any forwarding of `diezus.home.arpa` to the host from your
+router separately; `make clean` cannot change router DNS.
 
 ## On the specialist computer
 
@@ -326,8 +480,8 @@ Test on a machine you can restore: snapshot the host or use a VM first.
 1. **Connectivity:** `make ping` should report `pong` for the host.
 2. **Deploy:** `make deploy`. At the end it prints the Dashboard admin token
    (store it in your vault right away, see
-   [Dashboard admin token](#dashboard-admin-token)) and the path of the laptop
-   kubeconfig.
+   [Dashboard admin token](#dashboard-admin-token)), the path of the laptop
+   kubeconfig and the DNS answers from the host.
 3. **Check the cluster on the host:**
    `ssh <host> 'sudo k3s kubectl get nodes,pods -A'`. The node should be
    `Ready` and the `kubernetes-dashboard` pods `Running`.
@@ -342,7 +496,12 @@ Test on a machine you can restore: snapshot the host or use a VM first.
    - log in to <https://k3s.diezus.home.arpa/> with the token
 7. **Repeat netconf:** run `make netconf` again; it should report no changes
    to the firewall rules.
-8. **Cleanup, last and only on the test machine:** `make clean`, type `CLEAN`,
+8. **DNS:** run the `dig` checks in
+   [Debugging a name with dig](#debugging-a-name-with-dig), then the
+   [new-name test](#testing-that-a-new-name-is-published-do-this-after-every-dns-change)
+   with a throwaway `test.diezus.home.arpa` Ingress. Run `make dns` again:
+   it should report no changes.
+9. **Cleanup, last and only on the test machine:** `make clean`, type `CLEAN`,
    then confirm `ssh <host> 'command -v k3s'` prints nothing.
-9. **Full run:** run `make` (deploy + netconf) on the clean host to check the
+10. **Full run:** run `make` (deploy + netconf) on the clean host to check the
    whole flow end to end.

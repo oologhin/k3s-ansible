@@ -4,3 +4,7 @@
   roles:
   - role: k3s
     tags: ["install"]
+  # LAN DNS (k8s_gateway) runs last, once K3s and Helm are in place.
+  # `make dns` runs this role alone.
+  - role: dns
+    tags: ["dns"]

@@ -2,6 +2,26 @@
   become: true
   gather_facts: false
   tasks:
+    - name: Remove the LAN DNS server (k8s_gateway)
+      ansible.builtin.raw: |
+        removed=0
+        if [ -x /usr/local/bin/helm ] && [ -x /usr/local/bin/k3s ] \
+          && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm status k8s-gateway --namespace default >/dev/null 2>&1; then
+          KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm uninstall k8s-gateway --namespace default --wait
+          removed=1
+        fi
+        if [ -d /etc/rancher/k3s/dns ]; then
+          rm -rf /etc/rancher/k3s/dns
+          removed=1
+        fi
+        if [ "$removed" = 1 ]; then
+          echo DNS_REMOVED
+        else
+          echo DNS_NOT_FOUND
+        fi
+      register: dns_cleanup
+      changed_when: "'DNS_REMOVED' in dns_cleanup.stdout"
+
     - name: Remove netconf resources from the cluster
       ansible.builtin.raw: |
         set -e

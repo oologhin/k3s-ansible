@@ -1,0 +1,43 @@
+---
+# LAN DNS for *.<domain>, served by k8s_gateway (a CoreDNS build that answers
+# from Ingress, Service and HTTPRoute hostnames in every namespace).
+# https://github.com/k8s-gateway/k8s_gateway (canonical: codeberg.org/k8s-gateway)
+domain: diezus.home.arpa
+
+# Address the DNS server is published on (Service externalIPs, UDP+TCP 53). Also the
+# address of the static cluster records below. The Makefile passes k3s_node_ip.
+k3s_node_ip: ""
+dns_address: "{{ k3s_node_ip }}"
+
+# Everything outside {{ domain }} is forwarded here (the home router).
+dns_upstream: 192.168.50.1
+
+# Chart 4.x moved all settings under servers[]; the old chart-level domain /
+# watchedResources values no longer exist. The chart's appVersion (1.9.2)
+# lags the app, so the image tag is pinned separately.
+dns_release: k8s-gateway
+dns_namespace: default
+dns_chart: oci://codeberg.org/k8s-gateway/charts/k8s-gateway
+dns_chart_version: 4.0.1
+dns_image_repository: codeberg.org/k8s-gateway/k8s_gateway
+dns_image_tag: 1.12.0
+
+# Resources k8s_gateway reads hostnames from, in all namespaces. HTTPRoute
+# needs the Gateway API CRDs (K3s ships them); the role drops it if missing.
+dns_resources:
+  - Ingress
+  - Service
+  - HTTPRoute
+
+dns_ttl: 30
+
+# Names that belong to the cluster project itself and are not published by an
+# Ingress/Service/HTTPRoute that k8s_gateway can read. The Dashboard is served
+# by a Traefik IngressRoute (needed for its ServersTransport), which
+# k8s_gateway does not read. Application names do NOT go here: apps publish
+# them with an Ingress in their own namespace.
+dns_cluster_records:
+  - name: k3s
+    address: "{{ dns_address }}"
+
+dns_values_dir: /etc/rancher/k3s/dns
