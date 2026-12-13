@@ -25,6 +25,7 @@ over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
 - [4. OpenBao vault (`make vault`)](#4-openbao-vault-make-vault)
   - [First start: initialize and unseal](#first-start-initialize-and-unseal)
   - [After every restart: unseal](#after-every-restart-unseal)
+  - [Unseal automatically (`make auto-unseal`)](#unseal-automatically-make-auto-unseal)
   - [Storage and backups](#storage-and-backups)
 - [5. Certificate authority (`make ca`)](#5-certificate-authority-make-ca)
   - [Trusting the root certificate](#trusting-the-root-certificate)
@@ -39,7 +40,7 @@ over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
 flowchart LR
   subgraph laptop["💻 Your specialist laptop"]
     direction TB
-    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
+    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make auto-unseal</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
     tools["Ansible · Python · SSH client"]
     action --> tools
   end
@@ -94,7 +95,7 @@ the command line for another host or user, for example
 username from your SSH configuration. `ASK_SSH_PASS=1` enables the
 password prompt; omit it to use key-based authentication. These connection
 options also apply to `make check`, `make deploy`, `make netconf`,
-`make dns`, `make vault`, `make ca`, and `make clean`.
+`make dns`, `make vault`, `make ca`, `make auto-unseal`, and `make clean`.
 
 Away from home, reach tomis over Tailscale with `K3S_HOST=100.104.165.48`.
 Tailscale asks for a browser approval from time to time, and Ansible does not
@@ -118,6 +119,8 @@ make vault K3S_HOST=100.104.165.48
 | `K3S_NODE_IP` | `192.168.50.33` | Node IP passed to K3s (`--node-ip`) and used as the API address in the laptop kubeconfig; empty = auto-detect and use `K3S_HOST` |
 | `DOMAIN` | `diezus.home.arpa` | Internal DNS domain, used by `make netconf`, the DNS server (`make deploy`, `make dns`), `make vault` and `make ca` |
 | `DNS_UPSTREAM` | `192.168.50.1` | DNS server that every name outside `DOMAIN` is forwarded to (the home router) |
+| `K3S_TAILSCALE_IP` | `100.104.165.48` | The host's Tailscale address. With `K3S_NODE_IP`, the only addresses that may fetch the encrypted unseal keys from this laptop |
+| `NEW_KEYS` | `0` | `1` = `make auto-unseal` asks for the unseal keys again |
 | `FIREWALL_SOURCE` | *(any)* | Source network allowed through the host firewall, e.g. `192.168.50.0/24` |
 
 `K3S_NODE_IP` must be an address of `K3S_HOST`. The node IP and options are
@@ -482,7 +485,8 @@ on the host:
 |---|---|
 | Deploy or update | `make vault` |
 | Initialize, unseal and set up the CA, after the first `make vault` | `make ca` |
-| Unseal after a restart | `make ca`, or `kubectl -n default exec -it openbao-0 -- bao operator unseal` 3 times |
+| Unseal by itself after restarts, set up once | `make auto-unseal` |
+| Unseal by hand after a restart | `make ca`, or `kubectl -n default exec -it openbao-0 -- bao operator unseal` 3 times |
 | Check the state | `kubectl -n default exec openbao-0 -- bao status` |
 | Back up | see [Storage and backups](#storage-and-backups) |
 | Remove only the vault, **with all its secrets and the CA** | `helm -n default uninstall openbao`, then `kubectl -n default delete pvc data-openbao-0` |
@@ -521,8 +525,9 @@ revoke it.
 ### After every restart: unseal
 
 OpenBao starts **sealed** whenever its pod restarts, including after a reboot
-of the host, and applications cannot read secrets until you unseal it again.
-Run `make ca` and enter 3 different keys and an admin token when asked (the
+of the host, and applications cannot read secrets until it is unsealed again.
+[`make auto-unseal`](#unseal-automatically-make-auto-unseal) takes care of
+that. By hand, run `make ca` and enter 3 different keys and an admin token when asked (the
 input stays hidden). Or, without a token, run this 3 times on the host with a
 different key each time:
 
@@ -536,6 +541,65 @@ unsealing from the browser is not possible.
 A chart upgrade does not restart the pod by itself. After changing
 `vault_chart_version` and running `make vault`, apply it with
 `kubectl -n default delete pod openbao-0` and unseal again. The volume is kept.
+
+### Unseal automatically (`make auto-unseal`)
+
+Run this once, after `make ca`, on the laptop that will hold the key file:
+
+```sh
+make auto-unseal
+```
+
+It asks for the laptop's sudo password, the host's sudo password and 3 of your
+unseal keys. The host's security chip (TPM) encrypts the keys, and the
+encrypted file is stored **only on the laptop**, in
+`~/.config/openbao-unseal/keys.cred`. The laptop cannot read it; only this
+host's chip can.
+
+From then on, whenever the vault is sealed, the service `openbao-auto-unseal`
+on the host looks for the laptop every 15 seconds, over Tailscale and then on
+the LAN. It reads the file (port 8299), decrypts it in memory and unseals the
+vault. The laptop only has to be switched on and connected; nobody has to be
+logged in. It gives the file to the host's addresses only.
+
+| Situation | Result |
+|---|---|
+| The laptop is off when the host restarts | the vault stays sealed until the laptop is back |
+| The laptop is switched off later | no effect, the vault stays open |
+| The laptop is stolen | the file is useless without the host |
+| The host is stolen | the vault stays sealed, unless the thief can reach the laptop |
+| The host's TPM or mainboard is replaced | unseal by hand, then run `make auto-unseal NEW_KEYS=1` |
+
+If the host is stolen, switch the laptop's key service off and remove the host
+from your Tailscale network:
+
+```sh
+sudo systemctl disable --now openbao-unseal.socket
+```
+
+Your 5 unseal keys do not change and always work by hand: keep them in your
+password manager. Deleting the laptop's file does not lock you out.
+
+**Test it** from the laptop, now and after any change to this setup. Deleting
+the pod only restarts OpenBao; its data, the CA and the certificates are kept:
+
+```sh
+kubectl -n default delete pod openbao-0
+# wait a minute or two, then:
+kubectl -n default get pod openbao-0                             # 1/1 Running
+kubectl -n default exec openbao-0 -c openbao -- bao status       # Sealed  false
+```
+
+If it stays sealed, read the service's log. It is on the host, not on the
+laptop:
+
+```sh
+ssh -t diezus@192.168.50.33 sudo journalctl -u openbao-auto-unseal -n 20 --no-pager
+```
+
+The log says why it is waiting, for example that the laptop does not
+answer. After deleting the vault and creating a new one, run
+`make auto-unseal NEW_KEYS=1` with the new keys.
 
 ### Storage and backups
 
@@ -677,7 +741,8 @@ host selected by `K3S_HOST` or `INVENTORY`.
 > new `make ca`, every device must trust the new root certificate; remove the
 > old one from each.
 
-It removes the CA's certificates from Traefik and the host, and the root
+It removes the automatic unsealing from the host and the key file and its
+service from this laptop. It removes the CA's certificates from Traefik and the host, and the root
 certificate from this laptop (Chrome, command-line tools and
 `~/diezus.home.arpa-ca.crt`), but not from Firefox or other devices. It
 uninstalls the LAN DNS

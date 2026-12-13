@@ -2,6 +2,21 @@
   become: true
   gather_facts: false
   tasks:
+    # The encrypted keys are on the laptop; Makefile.clean removes them.
+    - name: Remove the automatic unsealing of the vault
+      ansible.builtin.raw: |
+        if [ -f /etc/systemd/system/openbao-auto-unseal.service ]; then
+          systemctl disable --now openbao-auto-unseal.service
+          rm -f /etc/systemd/system/openbao-auto-unseal.service
+          systemctl daemon-reload
+          echo AUTO_UNSEAL_REMOVED
+        else
+          echo AUTO_UNSEAL_NOT_FOUND
+        fi
+        rm -f /usr/local/sbin/openbao-auto-unseal
+      register: auto_unseal_cleanup
+      changed_when: "'AUTO_UNSEAL_REMOVED' in auto_unseal_cleanup.stdout"
+
     # The CA's private key is in the vault, removed below.
     - name: Remove the CA certificates from Traefik and the host
       ansible.builtin.raw: |

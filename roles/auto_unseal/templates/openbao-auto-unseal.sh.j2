@@ -1,0 +1,79 @@
+#!/bin/bash
+# Managed by Ansible (roles/auto_unseal). Whenever OpenBao is sealed, fetches
+# the encrypted unseal keys from the laptop, decrypts them with this machine's
+# TPM and unseals. The keys are only ever in memory and on pipes: never on
+# disk, never in the log, never in a process argument.
+#
+#   openbao-auto-unseal          run forever (the systemd service)
+#   openbao-auto-unseal --test   only check that the keys can be read
+set -uo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+laptop=({{ auto_unseal_laptop_addresses | join(' ') }})
+port={{ auto_unseal_port }}
+rejected={{ auto_unseal_run_dir }}/rejected
+
+bao() {
+  {{ auto_unseal_kubectl }} -n {{ auto_unseal_namespace }} exec -i {{ auto_unseal_pod }} -c openbao -- bao "$@"
+}
+
+is_sealed() {
+  local state
+  state=$(bao status -format=json </dev/null 2>/dev/null)
+  [[ $state == *'"initialized": true'* && $state == *'"sealed": true'* ]]
+}
+
+# Sets $file to the encrypted keys and $from to the address that had them.
+fetch() {
+  for from in "${laptop[@]}"; do
+    file=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && head -c 65536 <&3' _ "$from" "$port" 2>/dev/null)
+    [[ -n $file ]] && return 0
+  done
+  return 1
+}
+
+# Sets $keys. Only this machine's TPM can do it.
+decrypt() {
+  keys=$(printf '%s\n' "$file" | systemd-creds decrypt --name=openbao-unseal - - 2>/dev/null) && [[ -n $keys ]]
+}
+
+# Logs a message only when it differs from the previous one.
+last=
+say() { [[ $1 == "$last" ]] || echo "$1"; last=$1; }
+
+if [[ ${1:-} == --test ]]; then
+  # The first answer can be slow; try again before giving up.
+  fetch || { sleep 2; fetch; } || { sleep 2; fetch; } \
+    || { echo "No keys file received from the laptop (${laptop[*]} port $port)." >&2; exit 1; }
+  decrypt || { echo "The file from the laptop ($from) cannot be opened by this machine's TPM." >&2; exit 2; }
+  echo "OK: $(wc -w <<<"$keys") keys read from the laptop ($from)."
+  exit 0
+fi
+
+while true; do
+  if is_sealed; then
+    if ! fetch; then
+      say "The vault is sealed. Waiting for the laptop (${laptop[*]})."
+    elif [[ $(cat "$rejected" 2>/dev/null) == "$(sha256sum <<<"$file")" ]]; then
+      # Trying wrong keys again would disturb someone unsealing by hand.
+      say "The vault is sealed and the laptop's keys do not open it. Unseal by hand, then run: make auto-unseal NEW_KEYS=1"
+    elif ! decrypt; then
+      say "The file from the laptop ($from) cannot be opened by this machine's TPM. Run: make auto-unseal NEW_KEYS=1"
+    else
+      sent=0
+      for key in $keys; do
+        printf %s "$key" | bao write sys/unseal key=- >/dev/null 2>&1 && sent=$((sent + 1))
+      done
+      total=$(wc -w <<<"$keys")
+      unset key keys
+      if ! is_sealed; then
+        say "Vault unsealed with the keys from the laptop ($from)."
+        last=
+      elif ((sent == total - 1 || sent == total)); then
+        # OpenBao checks the keys together, so a wrong one shows on the last.
+        sha256sum <<<"$file" >"$rejected"
+      fi
+    fi
+    unset file
+  fi
+  sleep 15
+done
