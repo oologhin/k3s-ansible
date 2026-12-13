@@ -1,0 +1,21 @@
+---
+# Lets pods use the host's NVIDIA GPU. The driver itself is not installed here.
+# https://github.com/NVIDIA/k8s-device-plugin
+
+# false = skip a host without a working NVIDIA driver instead of failing.
+# `make deploy` sets it to false.
+gpu_required: true
+
+gpu_toolkit_repo: https://nvidia.github.io/libnvidia-container
+
+gpu_release: nvidia-device-plugin
+# The chart refuses the `default` namespace.
+gpu_namespace: kube-system
+gpu_chart_version: 0.20.2
+gpu_chart_url: "https://nvidia.github.io/k8s-device-plugin/stable/nvidia-device-plugin-{{ gpu_chart_version }}.tgz"
+
+# Any glibc image works: the NVIDIA runtime adds nvidia-smi to the container.
+gpu_test_image: docker.io/library/ubuntu:24.04
+
+# Chart values on the host.
+gpu_dir: /etc/rancher/k3s/gpu

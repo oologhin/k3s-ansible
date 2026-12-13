@@ -6,7 +6,8 @@
 
 Run this project from your specialist computer. Ansible connects to the host
 over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
-(k8s_gateway). Python 3 is installed on the host first if it is missing.
+(k8s_gateway). If the host has a working NVIDIA driver, pods can use its GPU too.
+Python 3 is installed on the host first if it is missing.
 
 ## Table of contents
 
@@ -30,6 +31,7 @@ over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
 - [5. Certificate authority (`make ca`)](#5-certificate-authority-make-ca)
   - [Trusting the root certificate](#trusting-the-root-certificate)
   - [Renewing](#renewing)
+- [6. GPU for pods (`make gpu`)](#6-gpu-for-pods-make-gpu)
 - [Removing the remote installation](#removing-the-remote-installation)
 - [On the specialist computer](#on-the-specialist-computer)
 - [Suggested test order](#suggested-test-order)
@@ -40,7 +42,7 @@ over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
 flowchart LR
   subgraph laptop["💻 Your specialist laptop"]
     direction TB
-    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make auto-unseal</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
+    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS + GPU)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make auto-unseal</b><br/>&nbsp;&nbsp;• <b>make gpu</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
     tools["Ansible · Python · SSH client"]
     action --> tools
   end
@@ -95,7 +97,7 @@ the command line for another host or user, for example
 username from your SSH configuration. `ASK_SSH_PASS=1` enables the
 password prompt; omit it to use key-based authentication. These connection
 options also apply to `make check`, `make deploy`, `make netconf`,
-`make dns`, `make vault`, `make ca`, `make auto-unseal`, and `make clean`.
+`make dns`, `make vault`, `make ca`, `make auto-unseal`, `make gpu`, and `make clean`.
 
 Away from home, reach tomis over Tailscale with `K3S_HOST=100.104.165.48`.
 Tailscale asks for a browser approval from time to time, and Ansible does not
@@ -140,8 +142,9 @@ existing install.
 
 Bare `make` (equivalent to `make all`) runs `make deploy` first, then
 `make netconf` to configure the internal HTTPS route. `make deploy` installs
-K3s and the Dashboard and, as its last step, the LAN DNS server (see
-[3. LAN DNS](#3-lan-dns-make-dns)); `make netconf` by itself only configures
+K3s, the Dashboard, the LAN DNS server (see
+[3. LAN DNS](#3-lan-dns-make-dns)) and, on a host with an NVIDIA driver, GPU
+support for pods (see [6. GPU for pods](#6-gpu-for-pods-make-gpu)); `make netconf` by itself only configures
 the route and expects K3s to be installed already. Run `make help` to list
 targets.
 
@@ -313,7 +316,7 @@ your device's trust store. Sign in with the
 
 ## 3. LAN DNS (`make dns`)
 
-`make deploy` ends by deploying a DNS server for `*.diezus.home.arpa` on the
+`make deploy` also deploys a DNS server for `*.diezus.home.arpa` on the
 cluster: [k8s_gateway](https://github.com/k8s-gateway/k8s_gateway), a CoreDNS
 build that answers from the hostnames of Kubernetes objects. `make dns` runs
 only that step again, for example after changing its settings. It needs an
@@ -719,6 +722,55 @@ kubectl -n kube-system get secret wildcard-tls -o jsonpath='{.data.tls\.crt}' | 
 A sealed vault does not affect HTTPS: Traefik has its own copy of the
 certificate.
 
+## 6. GPU for pods (`make gpu`)
+
+Lets pods use the host's NVIDIA GPU. `make deploy` does this as its last step.
+It needs a working NVIDIA driver on the host (`nvidia-smi` shows the card),
+which this project does not install. Without one, `make deploy` skips the step
+with a message and still succeeds.
+
+After installing the driver later, or to repeat only this step, run:
+
+```sh
+make gpu
+```
+
+Without a driver or without the cluster, `make gpu` stops and says so. Running
+it again is safe: it reinstalls nothing and does not restart K3s. What it does:
+
+1. installs the NVIDIA Container Toolkit from NVIDIA's package repository;
+2. restarts K3s if it does not use the toolkit yet. Running pods keep running,
+   but the Kubernetes API is away for a few seconds;
+3. deploys the NVIDIA device plugin (Helm release `nvidia-device-plugin` in
+   `kube-system`), which tells Kubernetes how many GPUs the node has;
+4. runs `nvidia-smi` in a throwaway pod and shows the result. This test is
+   skipped while another pod uses the GPU.
+
+The `nvidia` RuntimeClass alone does not mean that this is done: K3s creates it
+on every cluster.
+
+An application asks for the GPU in its own project. It needs **both** settings:
+
+```yaml
+spec:
+  runtimeClassName: nvidia
+  containers:
+    - name: app
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+```
+
+One GPU goes to one pod at a time. A second pod that asks for it stays
+`Pending` until the first one is gone.
+
+Check it at any time from the laptop:
+
+```sh
+kubectl describe node tomis | grep nvidia.com/gpu     # nvidia.com/gpu: 1
+kubectl -n kube-system get pods | grep nvidia         # 1/1 Running
+```
+
 ## Removing the remote installation
 
 `make clean` runs the separate cleanup Makefile and playbook against the same
@@ -741,7 +793,8 @@ host selected by `K3S_HOST` or `INVENTORY`.
 > new `make ca`, every device must trust the new root certificate; remove the
 > old one from each.
 
-It removes the automatic unsealing from the host and the key file and its
+It removes the GPU device plugin, and the NVIDIA Container Toolkit if `make gpu`
+installed it; the NVIDIA driver stays. It removes the automatic unsealing from the host and the key file and its
 service from this laptop. It removes the CA's certificates from Traefik and the host, and the root
 certificate from this laptop (Chrome, command-line tools and
 `~/diezus.home.arpa-ca.crt`), but not from Firefox or other devices. It
