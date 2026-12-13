@@ -26,12 +26,33 @@ Files with the same date and time belong together. Normally take the newest.
 | The project folder or GitHub is gone, tomis still works | step 1 |
 | The vault works, but secrets in it were deleted or overwritten | part A |
 | The vault was deleted, or its data is lost, but k3s works | steps 1, 3, 4, 5 |
-| tomis was reinstalled or replaced | all steps, 1 to 6 |
+| tomis was reinstalled or replaced | "DNS without tomis", then all steps, 1 to 6 |
+| Websites do not load because tomis is off or broken | "DNS without tomis" below |
 | The vault is only sealed (locked) | no restore needed: `make ca`, then 3 unseal keys and a token |
 
 Run everything on the laptop, not on tomis. The laptop needs `git`, `make`,
 `kubectl`, SSH access to tomis and this NAS folder. Replace
 `<date>-<time>` with the one in the file name.
+
+## DNS without tomis
+
+The router (`192.168.50.1`) tells all devices at home to use tomis
+(`192.168.50.33`) as their only DNS server. While tomis or its cluster is down,
+websites do not load on any of them, and tomis cannot download anything to
+install itself again.
+
+1. Open the router's page by its address, <http://192.168.50.1/>. This works
+   without DNS.
+2. In the DHCP server settings (LAN), change the DNS server from
+   `192.168.50.33` to `192.168.50.1`.
+3. Reconnect the devices that need it to the network, so that they pick it up.
+   **Include tomis** (restart it if it is running), and check there:
+   `resolvectl dns` must show `192.168.50.1` and no longer `192.168.50.33`.
+
+When tomis works again (after step 2 of the full restore), change the DNS server
+back to `192.168.50.33` and reconnect the devices. Until then the
+`*.diezus.home.arpa` names do not work on them. Do not enter both addresses:
+devices may ask either one, and the router does not know those names.
 
 ## Part A: put old secrets back into a working vault
 
@@ -86,7 +107,11 @@ each `make` command.
 ```sh
 cd ~/Projects/k3s-ansible
 make            # k3s, Dashboard, DNS, GPU and the Dashboard's address
+dig +short @192.168.50.33 k3s.diezus.home.arpa    # 192.168.50.33: tomis answers DNS again
 ```
+
+Now set the router's DNS server back to `192.168.50.33` (see "DNS without
+tomis"). The next steps need the names.
 
 ### 3. Create an empty vault
 

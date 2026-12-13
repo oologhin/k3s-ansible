@@ -8,6 +8,7 @@ DOMAIN ?= diezus.home.arpa
 clean:
 	@printf 'WARNING: this removes K3s and all cluster data, the LAN DNS server (k8s_gateway), the OpenBao vault WITH ALL ITS SECRETS and the certificate authority in it (this laptop stops trusting it too), netconf resources and certificates, GPU access for pods (not the NVIDIA driver), and Helm from %s.\n' "$(INVENTORY)"
 	@printf '%s\n' 'To keep the vault secrets, cancel and run `make backup` first (vault unsealed). Keep the unseal keys too.'
+	@printf '%s\n' 'If the router gives this host to your devices as their DNS server, set it back to the router (192.168.50.1) first: otherwise websites stop loading at home and the host cannot install K3s again.'
 	@printf 'Type CLEAN to continue: '; \
 	read -r confirmation; \
 	if [ "$$confirmation" != "CLEAN" ]; then \

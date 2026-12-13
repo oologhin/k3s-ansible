@@ -359,8 +359,18 @@ At the end, `make dns` (and `make deploy`) queries the server from the host
 with `dig` (if installed) and prints the answers for the static names,
 a missing name and `example.com`.
 
-For LAN devices to use it, the router must send `diezus.home.arpa` queries to
-`192.168.50.33`. Once that works, the router's own `k3s` host-name entry is
+For LAN devices to use it, set `192.168.50.33` as the DNS server in the router's
+DHCP settings, and reconnect the devices. Do not add the router as a second DNS
+server: devices may ask either one, and the router does not know these names.
+
+> [!IMPORTANT]
+> tomis is then the only DNS server at home. While it is off, or after
+> `make clean`, websites do not load on any device that uses it, and tomis
+> itself cannot download K3s. In that case set the DNS server in the router to
+> `192.168.50.1` and reconnect the devices, tomis included. Set it back once
+> `make deploy` has finished.
+
+Once that works, the router's own `k3s` host-name entry is
 no longer needed for name resolution (keep the DHCP reservation itself: it
 pins the host's IP).
 
@@ -445,7 +455,7 @@ dig @192.168.50.33 myapp.diezus.home.arpa +short   # expect 192.168.50.33
 dig @192.168.50.33 k3s.diezus.home.arpa +short     # Dashboard (static record)
 dig @192.168.50.33 nope.diezus.home.arpa           # status: NXDOMAIN
 dig @192.168.50.33 example.com +short              # answered through the router
-dig myapp.diezus.home.arpa +short                  # through the router: proves the router forwards
+dig myapp.diezus.home.arpa +short                  # the way this device resolves names
 ```
 
 If a name does not resolve:
@@ -458,8 +468,8 @@ kubectl -n default logs deploy/k8s-gateway   # logs NXDOMAIN answers and errors
 
 An Ingress without an `ADDRESS` (no `status.loadBalancer`) is not published:
 check its `ingressClassName`. If `dig @192.168.50.33` works but a plain `dig`
-does not, the router is not forwarding the domain yet, or the client caches
-an old answer.
+does not, the device is not using `192.168.50.33` as its DNS server (reconnect it
+to the network), or it caches an old answer.
 
 ## 4. OpenBao vault (`make vault`)
 
@@ -834,7 +844,9 @@ It does not remove the firewall rules added by `make netconf`, or the
 kubeconfig in `~/.kube/` on your specialist computer; remove those by hand if
 you no longer need them.
 
-This is destructive and requires typing `CLEAN` to confirm. Remove the local
+This is destructive and requires typing `CLEAN` to confirm. If your devices use
+the host as their DNS server, first set the router's DNS server back to
+`192.168.50.1` (see [3. LAN DNS](#3-lan-dns-make-dns)). Remove the local
 DNS record and any forwarding of `diezus.home.arpa` to the host from your
 router separately; `make clean` cannot change router DNS.
 
