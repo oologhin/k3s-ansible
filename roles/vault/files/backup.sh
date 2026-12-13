@@ -53,6 +53,7 @@ save() {
 stamp=$(date +%F-%H%M%S)
 save "$tmp/vault.snap" "vault-$stamp.snap"
 save "$tmp/project.bundle" "k3s-ansible-$stamp.bundle"
+save "$repo/roles/vault/files/RESTORE.md" "RESTORE.md"
 
 if [[ -n $(git -C "$repo" status --porcelain) ]]; then
   echo "Note: this project has uncommitted changes. They are NOT in the backup; commit them and run it again."
