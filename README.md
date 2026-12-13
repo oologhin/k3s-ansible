@@ -42,7 +42,7 @@ Python 3 is installed on the host first if it is missing.
 flowchart LR
   subgraph laptop["💻 Your specialist laptop"]
     direction TB
-    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS + GPU)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make auto-unseal</b><br/>&nbsp;&nbsp;• <b>make gpu</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
+    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS + GPU)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make auto-unseal</b><br/>&nbsp;&nbsp;• <b>make gpu</b><br/>&nbsp;&nbsp;• <b>make backup</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
     tools["Ansible · Python · SSH client"]
     action --> tools
   end
@@ -123,6 +123,7 @@ make vault K3S_HOST=100.104.165.48
 | `DNS_UPSTREAM` | `192.168.50.1` | DNS server that every name outside `DOMAIN` is forwarded to (the home router) |
 | `K3S_TAILSCALE_IP` | `100.104.165.48` | The host's Tailscale address. With `K3S_NODE_IP`, the only addresses that may fetch the encrypted unseal keys from this laptop |
 | `NEW_KEYS` | `0` | `1` = `make auto-unseal` asks for the unseal keys again |
+| `BACKUP_DIR` | `/mnt/NASO/Backup_Diezus.home.arpa` | Existing folder on this laptop where `make backup` saves the vault and this project |
 | `FIREWALL_SOURCE` | *(any)* | Source network allowed through the host firewall, e.g. `192.168.50.0/24` |
 
 `K3S_NODE_IP` must be an address of `K3S_HOST`. The node IP and options are
@@ -491,7 +492,7 @@ on the host:
 | Unseal by itself after restarts, set up once | `make auto-unseal` |
 | Unseal by hand after a restart | `make ca`, or `kubectl -n default exec -it openbao-0 -- bao operator unseal` 3 times |
 | Check the state | `kubectl -n default exec openbao-0 -- bao status` |
-| Back up | see [Storage and backups](#storage-and-backups) |
+| Back up to the NAS | `make backup`, see [Storage and backups](#storage-and-backups) |
 | Remove only the vault, **with all its secrets and the CA** | `helm -n default uninstall openbao`, then `kubectl -n default delete pvc data-openbao-0` |
 | Make this laptop trust the CA again | `make trust-ca` |
 | Remove the whole cluster, vault included | `make clean` |
@@ -617,16 +618,52 @@ not edit `vault_storage_size` after the first deployment: Kubernetes refuses
 the change and `make vault` fails. Changing it would mean taking a snapshot,
 deploying the vault anew and restoring the snapshot.
 
-The data exists only on that one disk, so take snapshots and copy them to
-another machine. After signing in inside the pod:
+The data exists only on that one disk, so back it up to the NAS, at least after
+every change to the vault's secrets:
 
 ```sh
-kubectl -n default exec -it openbao-0 -- bao login
-kubectl -n default exec openbao-0 -- bao operator raft snapshot save /tmp/vault.snap
-kubectl -n default exec openbao-0 -- cat /tmp/vault.snap > vault.snap
+make backup
 ```
 
-A snapshot is encrypted; restoring it still requires the unseal keys.
+It runs on the laptop, with the NAS share mounted and the vault unsealed, and
+asks for an OpenBao token (root or admin). The token stays hidden and is not
+stored. It saves two files in `BACKUP_DIR`
+(default `/mnt/NASO/Backup_Diezus.home.arpa`) and checks them. Older backups
+are never deleted; remove them by hand.
+
+| File | What it is |
+|---|---|
+| `vault-<date>-<time>.snap` | everything in the vault, encrypted |
+| `k3s-ansible-<date>-<time>.bundle` | this project with its git history: all the settings, roles and playbooks. Committed work only |
+
+It does **not** include the applications' own data, such as their databases and
+files; back that up from the application's project.
+
+To get the project back without GitHub:
+
+```sh
+git clone -b main k3s-ansible-<date>-<time>.bundle k3s-ansible
+```
+
+The vault file holds everything in the vault: the CA, the applications' secrets, settings
+and tokens. It is encrypted, and **useless without the unseal keys that were in
+use when it was made**. Keep those in your password manager, not on the NAS.
+
+**Restoring the vault** replaces everything in the vault with the backup. In a new, empty
+vault (`make vault`, then `bao operator init` and `bao operator unseal` in the
+pod, with temporary keys):
+
+```sh
+kubectl -n default exec -i openbao-0 -c openbao -- sh -c 'cat > /tmp/restore.snap' < vault-<date>-<time>.snap
+kubectl -n default exec -it openbao-0 -c openbao -- sh
+bao login                       # the new vault's temporary root token
+bao operator raft snapshot restore -force /tmp/restore.snap
+rm -f /tmp/restore.snap ~/.vault-token
+```
+
+From then on the **old** unseal keys and tokens count, and the temporary ones
+are void. Run `make ca` afterwards to install the certificate again, and
+`make auto-unseal NEW_KEYS=1` with the old keys.
 
 ## 5. Certificate authority (`make ca`)
 
@@ -778,16 +815,8 @@ host selected by `K3S_HOST` or `INVENTORY`.
 
 > [!CAUTION]
 > `make clean` also deletes the OpenBao vault **with all its secrets**. If you
-> need them, first save a snapshot on the host and copy it to another machine
-> (the vault must be unsealed, and `bao login` asks for a token):
->
-> ```sh
-> kubectl -n default exec -it openbao-0 -- bao login
-> kubectl -n default exec openbao-0 -- bao operator raft snapshot save /tmp/vault.snap
-> kubectl -n default exec openbao-0 -- cat /tmp/vault.snap > vault.snap
-> ```
->
-> Keep the unseal keys too: the snapshot is useless without them.
+> need them, run `make backup` first (the vault must be unsealed) and keep the
+> unseal keys too: the backup is useless without them.
 >
 > The certificate authority lives in the vault and is deleted with it. After a
 > new `make ca`, every device must trust the new root certificate; remove the
