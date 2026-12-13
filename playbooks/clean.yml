@@ -2,6 +2,55 @@
   become: true
   gather_facts: false
   tasks:
+    # The CA's private key is in the vault, removed below.
+    - name: Remove the CA certificates from Traefik and the host
+      ansible.builtin.raw: |
+        removed=0
+        if [ -x /usr/local/bin/k3s ] \
+          && /usr/local/bin/k3s kubectl -n kube-system get secret wildcard-tls >/dev/null 2>&1; then
+          /usr/local/bin/k3s kubectl -n kube-system delete tlsstore.traefik.io default --ignore-not-found=true
+          /usr/local/bin/k3s kubectl -n kube-system delete secret wildcard-tls
+          removed=1
+        fi
+        if [ -d /etc/rancher/k3s/ca ]; then
+          rm -rf /etc/rancher/k3s/ca
+          removed=1
+        fi
+        if [ "$removed" = 1 ]; then
+          echo CA_REMOVED
+        else
+          echo CA_NOT_FOUND
+        fi
+      register: ca_cleanup
+      changed_when: "'CA_REMOVED' in ca_cleanup.stdout"
+
+    # Deletes the stored secrets for good. Helm keeps the volume claim, so it
+    # is deleted separately.
+    - name: Remove the OpenBao vault and its data
+      ansible.builtin.raw: |
+        removed=0
+        if [ -x /usr/local/bin/helm ] && [ -x /usr/local/bin/k3s ] \
+          && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm status openbao --namespace default >/dev/null 2>&1; then
+          KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm uninstall openbao --namespace default --wait
+          removed=1
+        fi
+        if [ -x /usr/local/bin/k3s ] \
+          && /usr/local/bin/k3s kubectl -n default get pvc data-openbao-0 >/dev/null 2>&1; then
+          /usr/local/bin/k3s kubectl -n default delete pvc data-openbao-0 --timeout=120s
+          removed=1
+        fi
+        if [ -d /etc/rancher/k3s/vault ]; then
+          rm -rf /etc/rancher/k3s/vault
+          removed=1
+        fi
+        if [ "$removed" = 1 ]; then
+          echo VAULT_REMOVED
+        else
+          echo VAULT_NOT_FOUND
+        fi
+      register: vault_cleanup
+      changed_when: "'VAULT_REMOVED' in vault_cleanup.stdout"
+
     - name: Remove the LAN DNS server (k8s_gateway)
       ansible.builtin.raw: |
         removed=0

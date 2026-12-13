@@ -1,0 +1,156 @@
+---
+# Makes the OpenBao vault the certificate authority for *.<domain> and has
+# Traefik serve a wildcard certificate from it. Initializes and unseals the
+# vault first if needed (open_vault.yml), asking for what it cannot know.
+#
+# Tasks that handle keys, the token or a private key use no_log; their errors
+# are shown by the task that follows.
+- name: Set up the certificate authority
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  vars:
+    ca_exec: [kubectl, --namespace, "{{ ca_vault_namespace }}", exec, -i, "{{ ca_vault_pod }}", --container, openbao, --]
+  block:
+    # `bao status` exits 0 when unsealed, 2 when sealed or not initialized.
+    - name: Check the state of the vault
+      ansible.builtin.command:
+        argv: "{{ ca_exec + ['bao', 'status', '-format=json'] }}"
+      register: ca_vault_status
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Stop if the vault does not answer
+      ansible.builtin.fail:
+        msg: >-
+          OpenBao does not answer. Run `make vault` first.
+          {{ ca_vault_status.stderr | default('') }}
+      when: ca_vault_status.rc not in [0, 2] or ca_vault_status.stdout is not search('"sealed"')
+
+    - name: Open the vault
+      ansible.builtin.include_tasks: open_vault.yml
+      vars:
+        ca_state: "{{ ca_vault_status.stdout | from_json }}"
+
+    - name: Create the CA and its issuing role in OpenBao
+      ansible.builtin.command:
+        argv: "{{ ca_exec + ['sh', '-c', lookup('ansible.builtin.file', 'setup-ca.sh'), 'sh', domain, ca_common_name, ca_ttl, ca_cert_ttl] }}"
+        stdin: "{{ ca_token }}"
+      register: ca_setup
+      changed_when: "'CA_CREATED' in ca_setup.stdout"
+      failed_when: false
+      no_log: true
+
+    - name: Stop if the CA could not be set up
+      ansible.builtin.fail:
+        msg: "{{ ca_setup.stderr }}"
+      when: ca_setup.rc | default(0) != 0
+
+    # The certificate is public; reading it needs no token.
+    - name: Read the public root certificate
+      ansible.builtin.command:
+        argv: "{{ ca_exec + ['bao', 'read', '-field=certificate', 'pki/cert/ca'] }}"
+      register: ca_root
+      changed_when: false
+
+    - name: Create the CA directory on the host
+      ansible.builtin.file:
+        path: "{{ ca_host_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Save the root certificate on the host
+      ansible.builtin.copy:
+        dest: "{{ ca_host_dir }}/ca.crt"
+        content: "{{ ca_root.stdout }}\n"
+        mode: "0644"
+
+    - name: Save the root certificate on the laptop
+      ansible.builtin.copy:
+        dest: "{{ ca_laptop_cert }}"
+        content: "{{ ca_root.stdout }}\n"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+
+    - name: Install OpenSSL to check the current certificate
+      ansible.builtin.package:
+        name: openssl
+        state: present
+
+    - name: Check whether the current wildcard certificate is still good
+      ansible.builtin.shell: |
+        crt=$(kubectl -n {{ ca_traefik_namespace }} get secret {{ ca_tls_secret }} -o jsonpath='{.data.tls\.crt}' 2>/dev/null | base64 -d)
+        if echo "$crt" | openssl x509 -noout -checkend {{ ca_renew_days * 86400 }} >/dev/null 2>&1 \
+          && echo "$crt" | openssl verify -CAfile {{ ca_host_dir }}/ca.crt -verify_hostname test.{{ domain }} >/dev/null 2>&1; then
+          echo CERT_OK
+        fi
+      register: ca_current
+      changed_when: false
+
+    - name: Issue and install a new wildcard certificate
+      when: "'CERT_OK' not in ca_current.stdout"
+      block:
+        - name: Issue a certificate for *.{{ domain }}
+          ansible.builtin.command:
+            argv: "{{ ca_exec + ['sh', '-c', lookup('ansible.builtin.file', 'issue-cert.sh'), 'sh', domain] }}"
+            stdin: "{{ ca_token }}"
+          register: ca_issued
+          changed_when: true
+          failed_when: false
+          no_log: true
+
+        - name: Stop if no certificate was issued
+          ansible.builtin.fail:
+            msg: "{{ ca_issued.stderr }}"
+          when: ca_issued.rc | default(0) != 0
+
+        # Server-side apply keeps the key out of the last-applied annotation.
+        - name: Store it as a TLS secret for Traefik
+          vars:
+            ca_pair: "{{ (ca_issued.stdout | from_json).data }}"
+            ca_secret_manifest:
+              apiVersion: v1
+              kind: Secret
+              type: kubernetes.io/tls
+              metadata:
+                name: "{{ ca_tls_secret }}"
+                namespace: "{{ ca_traefik_namespace }}"
+              data:
+                tls.crt: "{{ (ca_pair.certificate ~ '\n') | b64encode }}"
+                tls.key: "{{ (ca_pair.private_key ~ '\n') | b64encode }}"
+          ansible.builtin.command:
+            argv: [kubectl, apply, --server-side, --force-conflicts, -f, "-"]
+            stdin: "{{ ca_secret_manifest | to_json }}"
+          changed_when: true
+          no_log: true
+
+    # Used for every HTTPS host that does not name a certificate of its own.
+    - name: Make it Traefik's default certificate
+      ansible.builtin.shell: |
+        kubectl apply -f - <<'K8S'
+        apiVersion: traefik.io/v1alpha1
+        kind: TLSStore
+        metadata:
+          name: default
+          namespace: {{ ca_traefik_namespace }}
+        spec:
+          defaultCertificate:
+            secretName: {{ ca_tls_secret }}
+        K8S
+      register: ca_store
+      changed_when: "' created' in ca_store.stdout or ' configured' in ca_store.stdout"
+
+    - name: Read the fingerprint of the root certificate
+      ansible.builtin.command:
+        argv: [openssl, x509, -in, "{{ ca_host_dir }}/ca.crt", -noout, -fingerprint, -sha256]
+      register: ca_fingerprint
+      changed_when: false
+
+- name: Show where the root certificate is
+  ansible.builtin.debug:
+    msg:
+      - "Root certificate on this laptop: {{ ca_laptop_cert }}"
+      - "{{ ca_fingerprint.stdout }}"
+      - "Install it on each device that opens https://*.{{ domain }} (see the README)."

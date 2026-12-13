@@ -1,0 +1,38 @@
+# Managed by Ansible (roles/vault). Values for the openbao chart {{ vault_chart_version }}.
+
+# The sidecar injector is a cluster-wide webhook; applications can use the
+# API without it.
+injector:
+  enabled: false
+
+server:
+  dataStorage:
+    enabled: true
+    size: {{ vault_storage_size }}
+    storageClass: {{ vault_storage_class }}
+
+  # One node with integrated (raft) storage: supports `bao operator raft
+  # snapshot` backups. The chart offers raft only in its "ha" mode.
+  ha:
+    enabled: true
+    replicas: 1
+    raft:
+      enabled: true
+      setNodeId: true
+    # With a single replica a disruption budget would only block node drains.
+    disruptionBudget:
+      enabled: false
+
+  # An ordinary Ingress, so the LAN DNS (roles/dns) publishes the name by itself.
+  # HTTPS only (no router on port 80). Traefik serves its default certificate:
+  # a throwaway one at first, the CA's wildcard after `make ca` (roles/ca).
+  ingress:
+    enabled: true
+    ingressClassName: traefik
+    annotations:
+      traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    # One replica, so the plain Service is enough. While OpenBao is sealed the
+    # pod is not ready and Traefik answers 503: unseal with kubectl.
+    activeService: false
+    hosts:
+      - host: {{ vault_fqdn }}

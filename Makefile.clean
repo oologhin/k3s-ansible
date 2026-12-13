@@ -1,11 +1,16 @@
 ANSIBLE_PLAYBOOK ?= ansible-playbook
-INVENTORY ?= tomis,
-SSH_ARGS ?=
+INVENTORY ?= 192.168.50.33,
+SSH_ARGS ?= -u diezus -e ansible_become_exe=sudo.ws
+DOMAIN ?= diezus.home.arpa
 
 .PHONY: clean
 
 clean:
-	@printf 'WARNING: this removes K3s and all cluster data, the LAN DNS server (k8s_gateway), netconf resources and certificates, and Helm from %s.\n' "$(INVENTORY)"
+	@printf 'WARNING: this removes K3s and all cluster data, the LAN DNS server (k8s_gateway), the OpenBao vault WITH ALL ITS SECRETS and the certificate authority in it (this laptop stops trusting it too), netconf resources and certificates, and Helm from %s.\n' "$(INVENTORY)"
+	@printf '%s\n' 'To keep the vault secrets, cancel and first run on the host (vault unsealed), then copy vault.snap elsewhere:' \
+		'  kubectl -n default exec -it openbao-0 -- bao login' \
+		'  kubectl -n default exec openbao-0 -- bao operator raft snapshot save /tmp/vault.snap' \
+		'  kubectl -n default exec openbao-0 -- cat /tmp/vault.snap > vault.snap'
 	@printf 'Type CLEAN to continue: '; \
 	read -r confirmation; \
 	if [ "$$confirmation" != "CLEAN" ]; then \
@@ -13,3 +18,4 @@ clean:
 		exit 1; \
 	fi
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) playbooks/clean.yml -K
+	@./roles/ca/files/trust-on-laptop.sh remove "$(DOMAIN)"

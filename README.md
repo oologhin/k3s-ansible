@@ -22,6 +22,13 @@ over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
   - [Publishing a name from an application project](#publishing-a-name-from-an-application-project)
   - [Testing that a new name is published (do this after every DNS change)](#testing-that-a-new-name-is-published-do-this-after-every-dns-change)
   - [Debugging a name with dig](#debugging-a-name-with-dig)
+- [4. OpenBao vault (`make vault`)](#4-openbao-vault-make-vault)
+  - [First start: initialize and unseal](#first-start-initialize-and-unseal)
+  - [After every restart: unseal](#after-every-restart-unseal)
+  - [Storage and backups](#storage-and-backups)
+- [5. Certificate authority (`make ca`)](#5-certificate-authority-make-ca)
+  - [Trusting the root certificate](#trusting-the-root-certificate)
+  - [Renewing](#renewing)
 - [Removing the remote installation](#removing-the-remote-installation)
 - [On the specialist computer](#on-the-specialist-computer)
 - [Suggested test order](#suggested-test-order)
@@ -32,7 +39,7 @@ over SSH and installs K3s, the Kubernetes Dashboard and the LAN DNS server
 flowchart LR
   subgraph laptop["💻 Your specialist laptop"]
     direction TB
-    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
+    action["Choose an action<br/>&nbsp;&nbsp;• <b>make</b> (deploy + netconf)<br/>&nbsp;&nbsp;• <b>make deploy</b> (K3s + Dashboard + DNS)<br/>&nbsp;&nbsp;• <b>make netconf</b><br/>&nbsp;&nbsp;• <b>make dns</b><br/>&nbsp;&nbsp;• <b>make vault</b><br/>&nbsp;&nbsp;• <b>make ca</b><br/>&nbsp;&nbsp;• <b>make clean</b>"]
     tools["Ansible · Python · SSH client"]
     action --> tools
   end
@@ -59,7 +66,7 @@ for exactly what it removes.
 ## Checking SSH connectivity
 
 `make ping` uses Ansible to connect to the configured host. By default, it uses
-your SSH configuration and keys, along with your default remote username. It
+your SSH configuration and keys, as user `diezus` on `192.168.50.33`. It
 does not automatically prompt for an SSH username or password; if key-based
 authentication fails, the connection will fail. Run it before deployment as a
 preflight check. The Ansible ping module also needs Python on the host; if
@@ -80,23 +87,36 @@ To specify a host and username and have Ansible prompt for the SSH password:
 make ping K3S_HOST=192.168.1.20 K3S_USER=ubuntu ASK_SSH_PASS=1
 ```
 
-`K3S_HOST` defaults to `tomis`. `K3S_USER` is optional when your SSH
-configuration already selects the right username. `ASK_SSH_PASS=1` enables the
+`K3S_HOST` defaults to `192.168.50.33` (tomis on the LAN) and `K3S_USER` to
+`diezus`, so plain `make vault` or `make dns` needs no options. Give either on
+the command line for another host or user, for example
+`make vault K3S_HOST=192.168.1.20 K3S_USER=ubuntu`; `K3S_USER=` (empty) uses the
+username from your SSH configuration. `ASK_SSH_PASS=1` enables the
 password prompt; omit it to use key-based authentication. These connection
 options also apply to `make check`, `make deploy`, `make netconf`,
-`make dns`, and `make clean`.
+`make dns`, `make vault`, `make ca`, and `make clean`.
+
+Away from home, reach tomis over Tailscale with `K3S_HOST=100.104.165.48`.
+Tailscale asks for a browser approval from time to time, and Ansible does not
+show its link: `make` then appears to hang at **Gathering Facts**. Run this
+first and open the link it prints:
+
+```sh
+ssh diezus@100.104.165.48 'echo OK'
+make vault K3S_HOST=100.104.165.48
+```
 
 ## Settings
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `K3S_HOST` | `tomis` | Host to deploy to (anything `ssh <name>` accepts) |
-| `K3S_USER` | *(SSH default)* | Remote SSH username |
+| `K3S_HOST` | `192.168.50.33` | Host to deploy to (anything `ssh <name>` accepts); the default is tomis on the LAN |
+| `K3S_USER` | `diezus` | Remote SSH username; empty = SSH default |
 | `ASK_SSH_PASS` | `0` | `1` = prompt for an SSH password |
 | `BECOME_EXE` | `sudo.ws` | sudo program used on the host. Ubuntu 25.10+ uses `sudo-rs` by default, which makes Ansible time out waiting for the password prompt; `sudo.ws` is the classic sudo Ubuntu still ships. Set `BECOME_EXE=` (empty) for hosts that don't have `sudo.ws` |
 | `CLUSTER_NAME` | `metamorphosis` | Cluster name: the cluster, context and user name in the laptop kubeconfig `~/.kube/<CLUSTER_NAME>.yaml` and in the SSH user's `~/.kube/config` on the host |
 | `K3S_NODE_IP` | `192.168.50.33` | Node IP passed to K3s (`--node-ip`) and used as the API address in the laptop kubeconfig; empty = auto-detect and use `K3S_HOST` |
-| `DOMAIN` | `diezus.home.arpa` | Internal DNS domain, used by `make netconf` and by the DNS server (`make deploy`, `make dns`) |
+| `DOMAIN` | `diezus.home.arpa` | Internal DNS domain, used by `make netconf`, the DNS server (`make deploy`, `make dns`), `make vault` and `make ca` |
 | `DNS_UPSTREAM` | `192.168.50.1` | DNS server that every name outside `DOMAIN` is forwarded to (the home router) |
 | `FIREWALL_SOURCE` | *(any)* | Source network allowed through the host firewall, e.g. `192.168.50.0/24` |
 
@@ -434,10 +454,233 @@ check its `ingressClassName`. If `dig @192.168.50.33` works but a plain `dig`
 does not, the router is not forwarding the domain yet, or the client caches
 an old answer.
 
+## 4. OpenBao vault (`make vault`)
+
+`make vault` deploys [OpenBao](https://openbao.org), the open-source fork of
+HashiCorp Vault, for storing secrets. It needs an existing cluster (run
+`make deploy` first) and is not part of `make` or `make deploy`.
+
+What the `vault` role sets up:
+
+- Helm release `openbao` in the `default` namespace, chart 0.30.8 (OpenBao
+  2.7.3), pinned in `roles/vault/defaults/main.yml`;
+- one server with integrated (raft) storage on a 512 MiB volume;
+- `https://vault.diezus.home.arpa/` for the web page and the API, through a
+  standard Ingress. The LAN DNS picks the name up from that Ingress by
+  itself. Browsers warn about the certificate until you run
+  [`make ca`](#5-certificate-authority-make-ca). Traefik ends the TLS connection; between
+  Traefik and OpenBao, inside the host, traffic is plain HTTP.
+
+`make vault` does not initialize or unseal OpenBao; `make ca` does, because
+someone must be there to save the keys. At the end, `make vault` prints the
+current state (not initialized, sealed or ready) and the next step.
+
+The commands at a glance. `make` runs on your specialist computer, `kubectl`
+on the host:
+
+| When | Command |
+|---|---|
+| Deploy or update | `make vault` |
+| Initialize, unseal and set up the CA, after the first `make vault` | `make ca` |
+| Unseal after a restart | `make ca`, or `kubectl -n default exec -it openbao-0 -- bao operator unseal` 3 times |
+| Check the state | `kubectl -n default exec openbao-0 -- bao status` |
+| Back up | see [Storage and backups](#storage-and-backups) |
+| Remove only the vault, **with all its secrets and the CA** | `helm -n default uninstall openbao`, then `kubectl -n default delete pvc data-openbao-0` |
+| Make this laptop trust the CA again | `make trust-ca` |
+| Remove the whole cluster, vault included | `make clean` |
+
+### First start: initialize and unseal
+
+Have your password manager open, then run on your specialist computer:
+
+```sh
+make ca
+```
+
+On a new vault it initializes it, shows the keys, waits until you press Enter,
+unseals the vault and sets up the [certificate authority](#5-certificate-authority-make-ca).
+
+> [!CAUTION]
+> The 5 unseal keys and the root token are shown **once** and are not saved
+> anywhere. Store them in your password manager before pressing Enter, then
+> clear the terminal. Opening the vault takes any 3 of the 5 keys. Without them
+> the stored secrets are lost: nobody can recover them.
+
+Until the vault is unsealed, the pod shows `0/1 Running`; that is normal.
+Afterwards:
+
+```sh
+kubectl -n default get pods                           # openbao-0  1/1  Running
+dig @192.168.50.33 vault.diezus.home.arpa +short      # 192.168.50.33
+```
+
+Open <https://vault.diezus.home.arpa/> and sign in with the root token. Use
+that token only for the first setup, then create a personal admin login and
+revoke it.
+
+### After every restart: unseal
+
+OpenBao starts **sealed** whenever its pod restarts, including after a reboot
+of the host, and applications cannot read secrets until you unseal it again.
+Run `make ca` and enter 3 different keys and an admin token when asked (the
+input stays hidden). Or, without a token, run this 3 times on the host with a
+different key each time:
+
+```sh
+kubectl -n default exec -it openbao-0 -- bao operator unseal
+```
+
+While it is sealed, the web page only shows `no available server` (503), so
+unsealing from the browser is not possible.
+
+A chart upgrade does not restart the pod by itself. After changing
+`vault_chart_version` and running `make vault`, apply it with
+`kubectl -n default delete pod openbao-0` and unseal again. The volume is kept.
+
+### Storage and backups
+
+There is no volume to define by hand. K3s includes the `local-path`
+StorageClass (its default), which creates the volume as a directory on the
+host, under `/var/lib/rancher/k3s/storage`.
+
+The role requests 512 MiB (`vault_storage_size`), plenty for secrets.
+`local-path` does not enforce that number, so if the vault ever outgrows it,
+it simply keeps using the host's disk: **there is nothing to increase**. Do
+not edit `vault_storage_size` after the first deployment: Kubernetes refuses
+the change and `make vault` fails. Changing it would mean taking a snapshot,
+deploying the vault anew and restoring the snapshot.
+
+The data exists only on that one disk, so take snapshots and copy them to
+another machine. After signing in inside the pod:
+
+```sh
+kubectl -n default exec -it openbao-0 -- bao login
+kubectl -n default exec openbao-0 -- bao operator raft snapshot save /tmp/vault.snap
+kubectl -n default exec openbao-0 -- cat /tmp/vault.snap > vault.snap
+```
+
+A snapshot is encrypted; restoring it still requires the unseal keys.
+
+## 5. Certificate authority (`make ca`)
+
+`make ca` (or `make CA`) makes the vault the certificate authority (CA) for
+`*.diezus.home.arpa`, so HTTPS works without browser warnings on devices that
+trust it. Run it after `make vault`. It asks for the sudo password and then
+does what the vault needs:
+
+| State of the vault | What `make ca` does first |
+|---|---|
+| New | initializes it, shows the 5 keys and the root token once, waits for Enter, unseals it |
+| Sealed | asks for 3 unseal keys and an OpenBao token (root or admin) |
+| Open | asks for the token |
+
+What you type stays hidden. Keys and tokens are never written to a file.
+
+What the `ca` role sets up:
+
+- a root CA in OpenBao, valid for 10 years. Its private key is created inside
+  the vault and never leaves it. The CA is limited to `diezus.home.arpa`: it
+  cannot vouch for any other site to a device that trusts it;
+- a certificate for `*.diezus.home.arpa`, valid for 1 year, as Traefik's
+  default certificate. Every HTTPS name that does not bring its own
+  certificate uses it: the vault, and application Ingresses without a `tls:`
+  secret. Applications do not handle certificates, but an Ingress restricted
+  to plain HTTP answers `404 page not found` over HTTPS. If it has the
+  annotation `traefik.ingress.kubernetes.io/router.entrypoints: web`, change
+  the value to `web,websecure` in the application's own project;
+- the public root certificate, saved as `~/diezus.home.arpa-ca.crt` on your
+  specialist computer.
+
+The certificate covers one level of names: `s3.diezus.home.arpa`, but not
+`a.b.diezus.home.arpa`. The Dashboard still uses its own self-signed
+certificate from `make netconf`, so its browser warning stays.
+
+### Trusting the root certificate
+
+**This laptop:** `make ca` does it as its last step, for Chrome/Chromium and
+for `curl` and other command-line tools. It asks for the laptop's own sudo
+password the first time. `make trust-ca` repeats only this step. Restart
+Chrome afterwards (`chrome://restart`), then check:
+
+```sh
+curl -I https://vault.diezus.home.arpa/ui/      # HTTP/2 200, no certificate error
+```
+
+**Chrome asks for a password** (`Enter Password or Pin for "NSS Certificate
+DB"`): that is the password of Chrome's certificate store, set on this laptop
+at some point. It is not your sudo password or a vault key. If you do not know
+it, press Ctrl-C and start a new, empty store:
+
+```sh
+certutil -L -d sql:$HOME/.pki/nssdb        # what is in the store now
+mkdir -p ~/nssdb-old && mv ~/.pki/nssdb/cert9.db ~/.pki/nssdb/key4.db ~/nssdb-old/
+make trust-ca
+```
+
+Check the list from the first command before the second: any other
+certificates in it, for example a personal one for a company login, are no
+longer available to Chrome until you import them again. Smart card modules,
+such as the Belgian eID, are kept.
+
+**Other Ubuntu computers:** copy `~/diezus.home.arpa-ca.crt` to the home folder
+there and run the same commands by hand (`certutil` is in `libnss3-tools`):
+
+```sh
+# Chrome
+certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "diezus.home.arpa Root CA" -i ~/diezus.home.arpa-ca.crt
+# curl and other command-line tools
+sudo cp ~/diezus.home.arpa-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
+```
+
+**Browsers, by hand:**
+
+- **Firefox:** Settings → Privacy & Security → Certificates → View
+  Certificates → Authorities → Import, and allow it to identify websites.
+- **Chrome/Chromium:** open `chrome://certificate-manager` and import it as a
+  trusted certificate.
+
+The file is public and safe to copy to phones and other computers.
+
+### Renewing
+
+Nothing renews the certificate automatically. Run `make ca` again once a year:
+it issues a new one when fewer than 30 days are left and otherwise changes
+nothing. The root CA is kept, so devices do not need to be set up again. To
+see the expiry date, on the host:
+
+```sh
+kubectl -n kube-system get secret wildcard-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate
+```
+
+A sealed vault does not affect HTTPS: Traefik has its own copy of the
+certificate.
+
 ## Removing the remote installation
 
 `make clean` runs the separate cleanup Makefile and playbook against the same
-host selected by `K3S_HOST` or `INVENTORY`. It uninstalls the LAN DNS
+host selected by `K3S_HOST` or `INVENTORY`.
+
+> [!CAUTION]
+> `make clean` also deletes the OpenBao vault **with all its secrets**. If you
+> need them, first save a snapshot on the host and copy it to another machine
+> (the vault must be unsealed, and `bao login` asks for a token):
+>
+> ```sh
+> kubectl -n default exec -it openbao-0 -- bao login
+> kubectl -n default exec openbao-0 -- bao operator raft snapshot save /tmp/vault.snap
+> kubectl -n default exec openbao-0 -- cat /tmp/vault.snap > vault.snap
+> ```
+>
+> Keep the unseal keys too: the snapshot is useless without them.
+>
+> The certificate authority lives in the vault and is deleted with it. After a
+> new `make ca`, every device must trust the new root certificate; remove the
+> old one from each.
+
+It removes the CA's certificates from Traefik and the host, and the root
+certificate from this laptop (Chrome, command-line tools and
+`~/diezus.home.arpa-ca.crt`), but not from Firefox or other devices. It
+uninstalls the LAN DNS
 server (Helm release `k8s-gateway` and `/etc/rancher/k3s/dns`). It removes the netconf
 `IngressRoute` (and the `Ingress` that earlier versions created), the Dashboard
 TLS secret, the Traefik ServersTransport and the generated certificate files.
@@ -470,8 +713,9 @@ uses it to install the Dashboard; a separate laptop-side Helm installation is
 not needed.
 
 You can run `make install_ansible` separately to prepare Ansible and its
-collection without deploying. `make clean` only cleans the remote host; it
-does not remove Ansible or collections from the specialist computer.
+collection without deploying. `make clean` cleans the remote host and
+removes the root certificate from the specialist computer; it does not remove
+Ansible or collections.
 
 ## Suggested test order
 

@@ -1,0 +1,25 @@
+---
+# Certificate authority for *.<domain>, run by the OpenBao vault (roles/vault).
+domain: diezus.home.arpa
+
+# Where roles/vault deployed OpenBao.
+ca_vault_namespace: default
+ca_vault_pod: openbao-0
+
+# The root certificate. Its private key is created inside OpenBao and never
+# leaves it. These apply only when the CA is first created.
+ca_common_name: "{{ domain }} Root CA"
+ca_ttl: 87600h # 10 years
+
+# The wildcard certificate Traefik serves. `make ca` renews it once fewer than
+# ca_renew_days are left; nothing renews it automatically.
+ca_cert_ttl: 8760h # 1 year
+ca_renew_days: 30
+
+# Traefik (K3s) runs in kube-system. Its TLSStore must be named "default".
+ca_traefik_namespace: kube-system
+ca_tls_secret: wildcard-tls
+
+# The public root certificate, to install on every device that should trust it.
+ca_host_dir: /etc/rancher/k3s/ca
+ca_laptop_cert: "{{ lookup('env', 'HOME') }}/{{ domain }}-ca.crt"
