@@ -1,0 +1,153 @@
+---
+# Sets up automatic unsealing (see defaults/main.yml for the idea). The laptop
+# side, serve-on-laptop.sh, is run by the Makefile just before this.
+#
+# The vault itself is not changed: its 5 unseal keys keep working by hand.
+# Tasks that handle them use no_log.
+- name: Check that this host has a TPM 2.0 chip
+  ansible.builtin.command: systemd-analyze has-tpm2
+  register: auto_unseal_tpm
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop if there is no usable TPM
+  ansible.builtin.fail:
+    msg: "Automatic unsealing needs a TPM 2.0 chip. {{ auto_unseal_tpm.stdout }} {{ auto_unseal_tpm.stderr }}"
+  when: auto_unseal_tpm.rc != 0
+
+- name: Require an address for the laptop
+  ansible.builtin.assert:
+    that: auto_unseal_laptop_addresses | length > 0
+    fail_msg: No Tailscale or LAN address found for this laptop.
+    quiet: true
+
+- name: Read the state of the vault
+  ansible.builtin.command: >-
+    {{ auto_unseal_kubectl }} -n {{ auto_unseal_namespace }}
+    exec {{ auto_unseal_pod }} -c openbao -- bao status -format=json
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: auto_unseal_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop if the vault is not initialized
+  ansible.builtin.fail:
+    msg: "The vault is missing or not initialized. Run `make vault` and `make ca` first. {{ auto_unseal_status.stderr }}"
+  when: auto_unseal_status.stdout is not search('"initialized":\s*true')
+
+- name: Install the unseal script
+  ansible.builtin.template:
+    src: openbao-auto-unseal.sh.j2
+    dest: "{{ auto_unseal_script }}"
+    mode: "0755"
+
+- name: Check whether the keys on the laptop already work
+  ansible.builtin.command: "{{ auto_unseal_script }} --test"
+  register: auto_unseal_existing
+  changed_when: false
+  failed_when: false
+
+- name: Encrypt the unseal keys for this host and store them on the laptop
+  when: auto_unseal_new_keys | bool or auto_unseal_existing.rc != 0
+  vars:
+    auto_unseal_threshold: "{{ (auto_unseal_status.stdout | from_json).t }}"
+    auto_unseal_keys: "{{ auto_unseal_typed.results | map(attribute='user_input') | map('trim') | list }}"
+  block:
+    - name: Ask for the unseal keys
+      ansible.builtin.pause:
+        prompt: "Unseal key {{ item }} of {{ auto_unseal_threshold }} from your password manager, each one different"
+        echo: false
+      loop: "{{ range(1, auto_unseal_threshold | int + 1) | list }}"
+      register: auto_unseal_typed
+      no_log: true
+
+    # Catches a pasted root token or a repeated key. Whether the keys are right
+    # only shows when the vault is sealed.
+    - name: Check that they look like different unseal keys
+      ansible.builtin.assert:
+        that:
+          - auto_unseal_keys | select('match', '^([A-Za-z0-9+/]{43}=|[A-Za-z0-9+/]{44}|[0-9a-f]{64,66})$') | list | length == auto_unseal_threshold | int
+          - auto_unseal_keys | unique | length == auto_unseal_threshold | int
+        fail_msg: These are not {{ auto_unseal_threshold }} different unseal keys (the root token is not one). Nothing was saved.
+        quiet: true
+
+    # Not tied to the boot state (PCRs), so firmware and kernel updates do not
+    # make the file unreadable.
+    - name: Encrypt the keys with this host's TPM
+      ansible.builtin.command:
+        argv: [systemd-creds, encrypt, --with-key=tpm2, --tpm2-pcrs=, --name=openbao-unseal, "-", "-"]
+        stdin: "{{ auto_unseal_keys | join('\n') }}"
+      register: auto_unseal_encrypted
+      changed_when: true
+      failed_when: false
+      no_log: true
+
+    - name: Stop if the TPM could not encrypt them
+      ansible.builtin.fail:
+        msg: "{{ auto_unseal_encrypted.stderr }}"
+      when: auto_unseal_encrypted.rc != 0
+
+    - name: Save the encrypted file on the laptop only
+      ansible.builtin.copy:
+        dest: "{{ auto_unseal_laptop_file }}"
+        content: "{{ auto_unseal_encrypted.stdout }}\n"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      diff: false
+
+- name: Read the keys back from the laptop, as after a restart
+  ansible.builtin.command: "{{ auto_unseal_script }} --test"
+  register: auto_unseal_test
+  changed_when: false
+  failed_when: false
+
+- name: Stop if that does not work
+  ansible.builtin.fail:
+    msg: "{{ auto_unseal_test.stderr }}"
+  when: auto_unseal_test.rc != 0
+
+- name: Install the unseal service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/openbao-auto-unseal.service
+    mode: "0644"
+    content: |
+      # Managed by Ansible (roles/auto_unseal)
+      [Unit]
+      Description=Unseal OpenBao with the keys from the laptop
+      After=k3s.service network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart={{ auto_unseal_script }}
+      Restart=always
+      RestartSec=15
+      RuntimeDirectory={{ auto_unseal_run_dir | basename }}
+      RuntimeDirectoryMode=0700
+      LimitCORE=0
+      NoNewPrivileges=yes
+      ProtectSystem=full
+      ProtectHome=yes
+      PrivateTmp=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+# Always restarted: that also forgets keys it had rejected.
+- name: Start the unseal service
+  ansible.builtin.systemd:
+    name: openbao-auto-unseal.service
+    daemon_reload: true
+    enabled: true
+    state: restarted
+  changed_when: false
+
+- name: Show the result
+  ansible.builtin.debug:
+    msg:
+      - "{{ auto_unseal_test.stdout }}"
+      - "Test it now: ssh {{ inventory_hostname }} kubectl -n {{ auto_unseal_namespace }} delete pod {{ auto_unseal_pod }}"
+      - "The vault should be open again within a minute or two. If not, unseal it by hand with your keys."

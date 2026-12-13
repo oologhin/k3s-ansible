@@ -24,6 +24,11 @@ BECOME_EXE   ?= sudo.ws
 CLUSTER_NAME ?= metamorphosis
 # Node IP for k3s (empty = auto-detect)
 K3S_NODE_IP  ?= 192.168.50.33
+# The host's Tailscale address; `make auto-unseal` lets it fetch the encrypted
+# keys from this laptop over Tailscale as well as over the LAN
+K3S_TAILSCALE_IP ?= 100.104.165.48
+# Set to 1 to enter the unseal keys again in `make auto-unseal`
+NEW_KEYS     ?= 0
 # Internal DNS domain used by the netconf, dns, vault and ca roles
 DOMAIN       ?= diezus.home.arpa
 # Optional source network allowed through the host firewall (e.g. 192.168.50.0/24);
@@ -40,6 +45,7 @@ NETCONF_PLAYBOOK := playbooks/netconf.yml
 DNS_PLAYBOOK := playbooks/dns.yml
 VAULT_PLAYBOOK := playbooks/vault.yml
 CA_PLAYBOOK := playbooks/ca.yml
+AUTO_UNSEAL_PLAYBOOK := playbooks/auto_unseal.yml
 VARS      := -e cluster_name=$(CLUSTER_NAME) $(if $(K3S_NODE_IP),-e k3s_node_ip=$(K3S_NODE_IP))
 DNS_VARS  := -e "domain=$(DOMAIN)" -e "dns_upstream=$(DNS_UPSTREAM)"
 SSH_ARGS  := $(if $(K3S_USER),-u "$(K3S_USER)") $(if $(filter 1,$(ASK_SSH_PASS)),-k) $(if $(BECOME_EXE),-e ansible_become_exe=$(BECOME_EXE))
@@ -91,11 +97,16 @@ CA: ca
 trust-ca:  ## make this laptop trust the CA (make ca already does it)
 	@./roles/ca/files/trust-on-laptop.sh add "$(DOMAIN)"
 
+# The laptop part comes first, so the host can test fetching the keys.
+auto-unseal: install_ansible  ## unseal the vault by itself after restarts, with a key file on this laptop
+	@./roles/auto_unseal/files/serve-on-laptop.sh add "$(strip $(K3S_NODE_IP) $(K3S_TAILSCALE_IP))"
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(AUTO_UNSEAL_PLAYBOOK) $(VARS) -e auto_unseal_new_keys=$(if $(filter 1,$(NEW_KEYS)),true,false) -K
+
 clean: laptop-deps  ## uninstall K3s and remove remote cluster data
 	$(MAKE) --no-print-directory -f Makefile.clean clean \
 		INVENTORY="$(INVENTORY)" SSH_ARGS='$(SSH_ARGS)' DOMAIN="$(DOMAIN)"
 
-.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca clean install_ansible
+.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca auto-unseal clean install_ansible
 
 # The playbook requires this collection on the specialist laptop.
 install_ansible: laptop-deps  ## install Ansible and required collections on this laptop

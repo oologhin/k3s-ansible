@@ -1,0 +1,27 @@
+---
+# Unseals OpenBao by itself after a restart. The unseal keys are encrypted by
+# the host's TPM chip and the encrypted file is kept on the laptop only, so
+# opening the vault takes both machines.
+
+# Where roles/vault deployed OpenBao.
+auto_unseal_namespace: default
+auto_unseal_pod: openbao-0
+auto_unseal_kubectl: /usr/local/bin/k3s kubectl
+
+# Where the host looks for the laptop, in this order: its Tailscale address
+# (encrypted, the same everywhere), then its address on the LAN.
+k3s_node_ip: ""
+auto_unseal_laptop_addresses: >-
+  {{ [lookup('ansible.builtin.pipe', 'tailscale ip -4 2>/dev/null || true'),
+      lookup('ansible.builtin.pipe', 'ip -4 route get ' ~ (k3s_node_ip or '192.0.2.1') ~ ' 2>/dev/null | grep -o "src [0-9.]*" | cut -d" " -f2')]
+     | map('trim') | select | unique | list }}
+auto_unseal_port: 8299
+
+# The encrypted keys on the laptop; serve-on-laptop.sh offers this file.
+auto_unseal_laptop_file: "{{ lookup('env', 'HOME') }}/.config/openbao-unseal/keys.cred"
+
+# true = ask for the unseal keys even if the saved file still works.
+auto_unseal_new_keys: false
+
+auto_unseal_script: /usr/local/sbin/openbao-auto-unseal
+auto_unseal_run_dir: /run/openbao-auto-unseal
