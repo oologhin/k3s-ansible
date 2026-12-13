@@ -31,6 +31,8 @@ K3S_TAILSCALE_IP ?= 100.104.165.48
 NEW_KEYS     ?= 0
 # Internal DNS domain used by the netconf, dns, vault and ca roles
 DOMAIN       ?= diezus.home.arpa
+# Existing folder on this laptop (a mounted NAS share) for `make backup`
+BACKUP_DIR   ?= /mnt/NASO/Backup_Diezus.home.arpa
 # Optional source network allowed through the host firewall (e.g. 192.168.50.0/24);
 # empty = any source. Used by netconf only when ufw or firewalld is active.
 FIREWALL_SOURCE ?=
@@ -103,6 +105,10 @@ auto-unseal: install_ansible  ## unseal the vault by itself after restarts, with
 	@./roles/auto_unseal/files/serve-on-laptop.sh add "$(strip $(K3S_NODE_IP) $(K3S_TAILSCALE_IP))"
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(AUTO_UNSEAL_PLAYBOOK) $(VARS) -e auto_unseal_new_keys=$(if $(filter 1,$(NEW_KEYS)),true,false) -K
 
+# Runs on the laptop only: needs its kubeconfig from make deploy, no sudo.
+backup:  ## back up the vault and this project's code to BACKUP_DIR (the NAS)
+	@KUBECONFIG="$(HOME)/.kube/$(CLUSTER_NAME).yaml" ./roles/vault/files/backup.sh "$(BACKUP_DIR)"
+
 gpu: install_ansible  ## (re)run only the GPU setup for pods; needs make deploy and the NVIDIA driver
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(GPU_PLAYBOOK) -K
 
@@ -110,7 +116,7 @@ clean: laptop-deps  ## uninstall K3s and remove remote cluster data
 	$(MAKE) --no-print-directory -f Makefile.clean clean \
 		INVENTORY="$(INVENTORY)" SSH_ARGS='$(SSH_ARGS)' DOMAIN="$(DOMAIN)"
 
-.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca auto-unseal gpu clean install_ansible
+.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca auto-unseal backup gpu clean install_ansible
 
 # The playbook requires this collection on the specialist laptop.
 install_ansible: laptop-deps  ## install Ansible and required collections on this laptop
