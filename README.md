@@ -627,14 +627,15 @@ make backup
 
 It runs on the laptop, with the NAS share mounted and the vault unsealed, and
 asks for an OpenBao token (root or admin). The token stays hidden and is not
-stored. It saves two files in `BACKUP_DIR`
+stored. It saves three files in `BACKUP_DIR`
 (default `/mnt/NASO/Backup_Diezus.home.arpa`) and checks them. Older backups
-are never deleted; remove them by hand.
+are never deleted; remove them by hand. `RESTORE.md` is replaced on every run.
 
 | File | What it is |
 |---|---|
 | `vault-<date>-<time>.snap` | everything in the vault, encrypted |
 | `k3s-ansible-<date>-<time>.bundle` | this project with its git history: all the settings, roles and playbooks. Committed work only |
+| `RESTORE.md` | [how to restore](roles/vault/files/RESTORE.md), step by step for each situation |
 
 It does **not** include the applications' own data, such as their databases and
 files; back that up from the application's project.
@@ -649,21 +650,9 @@ The vault file holds everything in the vault: the CA, the applications' secrets,
 and tokens. It is encrypted, and **useless without the unseal keys that were in
 use when it was made**. Keep those in your password manager, not on the NAS.
 
-**Restoring the vault** replaces everything in the vault with the backup. In a new, empty
-vault (`make vault`, then `bao operator init` and `bao operator unseal` in the
-pod, with temporary keys):
-
-```sh
-kubectl -n default exec -i openbao-0 -c openbao -- sh -c 'cat > /tmp/restore.snap' < vault-<date>-<time>.snap
-kubectl -n default exec -it openbao-0 -c openbao -- sh
-bao login                       # the new vault's temporary root token
-bao operator raft snapshot restore -force /tmp/restore.snap
-rm -f /tmp/restore.snap ~/.vault-token
-```
-
-From then on the **old** unseal keys and tokens count, and the temporary ones
-are void. Run `make ca` afterwards to install the certificate again, and
-`make auto-unseal NEW_KEYS=1` with the old keys.
+**To restore**, follow [RESTORE.md](roles/vault/files/RESTORE.md); a copy lies next
+to the backups. After a restore the **old** unseal keys and tokens count. Do not
+run `make ca` on an empty vault before restoring into it: it would create a new CA.
 
 ## 5. Certificate authority (`make ca`)
 
