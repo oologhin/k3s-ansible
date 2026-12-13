@@ -6,7 +6,7 @@ DOMAIN ?= diezus.home.arpa
 .PHONY: clean
 
 clean:
-	@printf 'WARNING: this removes K3s and all cluster data, the LAN DNS server (k8s_gateway), the OpenBao vault WITH ALL ITS SECRETS and the certificate authority in it (this laptop stops trusting it too), netconf resources and certificates, and Helm from %s.\n' "$(INVENTORY)"
+	@printf 'WARNING: this removes K3s and all cluster data, the LAN DNS server (k8s_gateway), the OpenBao vault WITH ALL ITS SECRETS and the certificate authority in it (this laptop stops trusting it too), netconf resources and certificates, GPU access for pods (not the NVIDIA driver), and Helm from %s.\n' "$(INVENTORY)"
 	@printf '%s\n' 'To keep the vault secrets, cancel and first run on the host (vault unsealed), then copy vault.snap elsewhere:' \
 		'  kubectl -n default exec -it openbao-0 -- bao login' \
 		'  kubectl -n default exec openbao-0 -- bao operator raft snapshot save /tmp/vault.snap' \

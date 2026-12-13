@@ -66,6 +66,33 @@
       register: vault_cleanup
       changed_when: "'VAULT_REMOVED' in vault_cleanup.stdout"
 
+    # The NVIDIA driver stays, and so does a toolkit that `make gpu` found
+    # already installed (then its .list file does not exist).
+    - name: Remove GPU access for pods
+      ansible.builtin.raw: |
+        removed=0
+        if [ -x /usr/local/bin/helm ] && [ -x /usr/local/bin/k3s ] \
+          && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm status nvidia-device-plugin --namespace kube-system >/dev/null 2>&1; then
+          KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm uninstall nvidia-device-plugin --namespace kube-system --wait
+          removed=1
+        fi
+        if [ -d /etc/rancher/k3s/gpu ]; then
+          rm -rf /etc/rancher/k3s/gpu
+          removed=1
+        fi
+        if grep -qs 'roles/gpu' /etc/apt/sources.list.d/nvidia-container-toolkit.list; then
+          DEBIAN_FRONTEND=noninteractive apt-get purge -y nvidia-container-toolkit nvidia-container-toolkit-base libnvidia-container-tools libnvidia-container1 || exit 1
+          rm -f /etc/apt/sources.list.d/nvidia-container-toolkit.list /etc/apt/keyrings/nvidia-container-toolkit.asc
+          removed=1
+        fi
+        if [ "$removed" = 1 ]; then
+          echo GPU_REMOVED
+        else
+          echo GPU_NOT_FOUND
+        fi
+      register: gpu_cleanup
+      changed_when: "'GPU_REMOVED' in gpu_cleanup.stdout"
+
     - name: Remove the LAN DNS server (k8s_gateway)
       ansible.builtin.raw: |
         removed=0

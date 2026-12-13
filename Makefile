@@ -46,6 +46,7 @@ DNS_PLAYBOOK := playbooks/dns.yml
 VAULT_PLAYBOOK := playbooks/vault.yml
 CA_PLAYBOOK := playbooks/ca.yml
 AUTO_UNSEAL_PLAYBOOK := playbooks/auto_unseal.yml
+GPU_PLAYBOOK := playbooks/gpu.yml
 VARS      := -e cluster_name=$(CLUSTER_NAME) $(if $(K3S_NODE_IP),-e k3s_node_ip=$(K3S_NODE_IP))
 DNS_VARS  := -e "domain=$(DOMAIN)" -e "dns_upstream=$(DNS_UPSTREAM)"
 SSH_ARGS  := $(if $(K3S_USER),-u "$(K3S_USER)") $(if $(filter 1,$(ASK_SSH_PASS)),-k) $(if $(BECOME_EXE),-e ansible_become_exe=$(BECOME_EXE))
@@ -75,7 +76,7 @@ ping: laptop-deps  ## check Ansible can reach the node
 check: install_ansible  ## dry run against an existing install (run deploy first)
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(PLAYBOOK) $(VARS) $(DNS_VARS) --check --diff -K
 
-deploy: install_ansible  ## install k3s, the Dashboard and the LAN DNS (k8s_gateway)
+deploy: install_ansible  ## install k3s, the Dashboard, the LAN DNS (k8s_gateway) and GPU support
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(PLAYBOOK) $(VARS) $(DNS_VARS) -K
 
 netconf: laptop-deps  ## configure Dashboard ingress and local HTTPS
@@ -102,11 +103,14 @@ auto-unseal: install_ansible  ## unseal the vault by itself after restarts, with
 	@./roles/auto_unseal/files/serve-on-laptop.sh add "$(strip $(K3S_NODE_IP) $(K3S_TAILSCALE_IP))"
 	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(AUTO_UNSEAL_PLAYBOOK) $(VARS) -e auto_unseal_new_keys=$(if $(filter 1,$(NEW_KEYS)),true,false) -K
 
+gpu: install_ansible  ## (re)run only the GPU setup for pods; needs make deploy and the NVIDIA driver
+	$(ANSIBLE_PLAYBOOK) -i "$(INVENTORY)" $(SSH_ARGS) $(GPU_PLAYBOOK) -K
+
 clean: laptop-deps  ## uninstall K3s and remove remote cluster data
 	$(MAKE) --no-print-directory -f Makefile.clean clean \
 		INVENTORY="$(INVENTORY)" SSH_ARGS='$(SSH_ARGS)' DOMAIN="$(DOMAIN)"
 
-.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca auto-unseal clean install_ansible
+.PHONY: all help laptop-deps ping check deploy netconf dns vault ca CA trust-ca auto-unseal gpu clean install_ansible
 
 # The playbook requires this collection on the specialist laptop.
 install_ansible: laptop-deps  ## install Ansible and required collections on this laptop

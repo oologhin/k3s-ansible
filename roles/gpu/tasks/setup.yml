@@ -1,0 +1,207 @@
+---
+- name: Look for K3s and Helm from make deploy
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/local/bin/k3s
+    - /usr/local/bin/helm
+  register: gpu_prereqs
+
+- name: Stop if K3s or Helm is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ gpu_prereqs.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}
+      not found on the host. `make gpu` needs an existing cluster: run `make deploy` first.
+  when: gpu_prereqs.results | rejectattr('stat.exists') | list | length > 0
+
+- name: Look for the NVIDIA Container Toolkit
+  ansible.builtin.stat:
+    path: /usr/bin/nvidia-container-runtime
+  register: gpu_toolkit
+
+# `make clean` removes the toolkit only if this .list file exists, so one that
+# was installed by hand stays.
+- name: Install the NVIDIA Container Toolkit
+  when: not gpu_toolkit.stat.exists
+  block:
+    - name: Stop on hosts without apt
+      ansible.builtin.fail:
+        msg: This role installs the NVIDIA Container Toolkit with apt only. Install it by hand, then run `make gpu` again.
+      when: ansible_facts['pkg_mgr'] != 'apt'
+
+    - name: Add NVIDIA's package signing key
+      ansible.builtin.get_url:
+        url: "{{ gpu_toolkit_repo }}/gpgkey"
+        dest: /etc/apt/keyrings/nvidia-container-toolkit.asc
+        mode: "0644"
+
+    - name: Add NVIDIA's package repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/nvidia-container-toolkit.list
+        mode: "0644"
+        content: |
+          # Managed by Ansible (roles/gpu)
+          deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit.asc] {{ gpu_toolkit_repo }}/stable/deb/$(ARCH) /
+
+    - name: Install the toolkit package
+      ansible.builtin.apt:
+        name: nvidia-container-toolkit
+        update_cache: true
+
+# K3s looks for the toolkit only when it starts. The `nvidia` RuntimeClass
+# proves nothing: K3s creates it on every cluster.
+- name: Check whether K3s already uses the NVIDIA runtime
+  ansible.builtin.command: grep -q nvidia-container-runtime /var/lib/rancher/k3s/agent/etc/containerd/config.toml
+  register: gpu_containerd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Restart K3s so that it finds the toolkit (running pods keep running)
+  ansible.builtin.systemd:
+    name: k3s
+    state: restarted
+  when: gpu_containerd.rc != 0
+
+- name: Check that K3s found the toolkit
+  ansible.builtin.command: grep -q nvidia-container-runtime /var/lib/rancher/k3s/agent/etc/containerd/config.toml
+  register: gpu_containerd_after
+  until: gpu_containerd_after.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Deploy the NVIDIA device plugin
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    PATH: "{{ ansible_facts['env']['PATH'] }}:/usr/local/bin"
+  vars:
+    gpu_node: "{{ ansible_facts['nodename'] | lower }}"
+  block:
+    - name: Wait for the node to be ready
+      ansible.builtin.command:
+        argv: [kubectl, wait, --for=condition=Ready, "node/{{ gpu_node }}", --timeout=30s]
+      register: gpu_node_ready
+      until: gpu_node_ready.rc == 0
+      retries: 6
+      delay: 5
+      changed_when: false
+
+    # The plugin only runs on nodes with this label.
+    - name: Label the node as having a GPU
+      ansible.builtin.command:
+        argv: [kubectl, label, node, "{{ gpu_node }}", nvidia.com/gpu.present=true, --overwrite]
+      register: gpu_label
+      changed_when: "'not labeled' not in gpu_label.stdout"
+
+    - name: Create the GPU settings directory
+      ansible.builtin.file:
+        path: "{{ gpu_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Write the nvidia-device-plugin chart values
+      ansible.builtin.copy:
+        dest: "{{ gpu_dir }}/values.yaml"
+        mode: "0600"
+        content: |
+          # Managed by Ansible (roles/gpu)
+          # Without this runtime the plugin starts but does not see the GPU.
+          runtimeClassName: nvidia
+      register: gpu_values
+
+    - name: Look up the installed nvidia-device-plugin release
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - list
+          - --namespace
+          - "{{ gpu_namespace }}"
+          - --filter
+          - "^{{ gpu_release }}$"
+          - --output
+          - json
+      register: gpu_release_list
+      changed_when: false
+      check_mode: false
+
+    - name: Install or upgrade nvidia-device-plugin {{ gpu_chart_version }}
+      vars:
+        gpu_current: "{{ (gpu_release_list.stdout | from_json) | first | default({}) }}"
+      when: >-
+        gpu_values is changed
+        or gpu_current.get('chart', '') != 'nvidia-device-plugin-' ~ gpu_chart_version
+        or gpu_current.get('status', '') != 'deployed'
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - upgrade
+          - --install
+          - "{{ gpu_release }}"
+          - "{{ gpu_chart_url }}"
+          - --namespace
+          - "{{ gpu_namespace }}"
+          - --values
+          - "{{ gpu_dir }}/values.yaml"
+          - --wait
+          - --timeout
+          - 5m
+      changed_when: true
+
+    - name: Wait until the node offers the GPU
+      ansible.builtin.command:
+        argv: [kubectl, get, node, "{{ gpu_node }}", -o, 'jsonpath={.status.allocatable.nvidia\.com/gpu}']
+      register: gpu_count
+      until: gpu_count.stdout | int > 0
+      retries: 24
+      delay: 5
+      changed_when: false
+      when: not ansible_check_mode
+
+    # Skipped while another pod has the GPU: the test pod would wait for it.
+    - name: Run nvidia-smi in a test pod
+      ansible.builtin.shell: |
+        used=$(kubectl get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed \
+          -o jsonpath='{.items[*].spec.containers[*].resources.limits.nvidia\.com/gpu}')
+        if [ -n "$used" ]; then
+          echo "Test pod skipped: another pod is using the GPU."
+          exit 0
+        fi
+        trap 'kubectl -n default delete pod gpu-test --ignore-not-found --wait=false >/dev/null' EXIT
+        kubectl -n default delete pod gpu-test --ignore-not-found >/dev/null
+        kubectl apply -f - >/dev/null <<'POD' || exit 1
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: gpu-test
+          namespace: default
+        spec:
+          restartPolicy: Never
+          runtimeClassName: nvidia
+          containers:
+            - name: test
+              image: {{ gpu_test_image }}
+              command: [nvidia-smi, -L]
+              resources:
+                limits:
+                  nvidia.com/gpu: 1
+        POD
+        if kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/gpu-test --timeout=180s >/dev/null; then
+          echo "Seen from inside a pod: $(kubectl -n default logs gpu-test)"
+        else
+          kubectl -n default describe pod gpu-test | tail -n 25 >&2
+          kubectl -n default logs gpu-test >&2
+          exit 1
+        fi
+      register: gpu_test
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: Show the result
+  ansible.builtin.debug:
+    msg:
+      - "The node offers {{ gpu_count.stdout }} GPU (nvidia.com/gpu)."
+      - "{{ gpu_test.stdout }}"
+      - "A pod that needs it sets `runtimeClassName: nvidia` and the limit `nvidia.com/gpu: 1`."
+  when: not ansible_check_mode

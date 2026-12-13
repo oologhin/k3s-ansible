@@ -1,0 +1,24 @@
+---
+# Makes the host's NVIDIA GPU available to pods: installs the NVIDIA Container
+# Toolkit, lets K3s pick it up and deploys the NVIDIA device plugin. Expects K3s
+# and Helm from `make deploy` and the NVIDIA driver on the host.
+- name: Check that the NVIDIA driver works
+  ansible.builtin.command: nvidia-smi -L
+  register: gpu_driver
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop if the driver does not work
+  ansible.builtin.fail:
+    msg: "`nvidia-smi` does not work on the host. Install the NVIDIA driver and reboot first. {{ gpu_driver.stdout }} {{ gpu_driver.stderr }}"
+  when: gpu_driver.rc != 0 and gpu_required | bool
+
+- name: Say that GPU setup is skipped
+  ansible.builtin.debug:
+    msg: "No working NVIDIA driver on this host, so GPU setup is skipped. If it has an NVIDIA GPU, install the driver, reboot and run `make gpu`."
+  when: gpu_driver.rc != 0 and not gpu_required | bool
+
+- name: Set up the GPU for pods
+  ansible.builtin.include_tasks: setup.yml
+  when: gpu_driver.rc == 0

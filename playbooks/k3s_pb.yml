@@ -4,7 +4,12 @@
   roles:
   - role: k3s
     tags: ["install"]
-  # LAN DNS (k8s_gateway) runs last, once K3s and Helm are in place.
+  # LAN DNS (k8s_gateway) runs once K3s and Helm are in place.
   # `make dns` runs this role alone.
   - role: dns
     tags: ["dns"]
+  # Skipped on a host without an NVIDIA driver. `make gpu` runs this role alone.
+  - role: gpu
+    tags: ["gpu"]
+    vars:
+      gpu_required: false
